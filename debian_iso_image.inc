@@ -166,6 +166,8 @@ etcd-3.5.26-client
 etcd-3.5.26-server
 etcd-3.6.9-client
 etcd-3.6.9-server
+etcd-3.7.3-client
+etcd-3.7.3-server
 #golang-etcd-<version>-server-dev  # not used
 
 #facter

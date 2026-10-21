@@ -1,0 +1,12 @@
+---
+debname: etcd-3.7.3
+debver: 3.7.3
+dl_path:
+  name: etcd-3.7.3.tar.gz
+  url: https://github.com/etcd-io/etcd/releases/download/v3.7.3/etcd-v3.7.3-linux-amd64.tar.gz
+  sha256sum: 5dfa9cc3b3ce3b4b491fbcc2057d3daa166bcc6676f743fcd20f8e5760cb9775
+revision:
+  dist: $STX_DIST
+  GITREVCOUNT:
+    BASE_SRCREV: 4493a3146c752e2d3cd11ea8fa964a9399dd8b52
+    SRC_DIR: ${MY_REPO}/stx/integ/kubernetes/etcd-3.7.3
