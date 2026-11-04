@@ -1,3 +1,9 @@
+runc (1.5.2) STABLE; urgency=medium
+
+  * Updated runc to 1.5.2
+
+ -- rbanavas <rakeshkumarreddy.banavasi@windriver.com>  Wed, 04 Nov 2026 01:55:00 -0500
+
 runc (1.4.2) STABLE; urgency=medium
 
   * Updated runc to 1.4.2

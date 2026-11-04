@@ -1,12 +1,12 @@
 ---
 debname: runc
-debver: 1.4.2
+debver: 1.5.2
 src_path: null
 dl_files:
   runc.amd64:
     topdir: null
-    url: https://github.com/opencontainers/runc/releases/download/v1.4.2/runc.amd64
-    sha256sum: ac8a90f9e225bb9322189937b230cdc5478d5753f0e31e1bda98a5cf06bd9539
+    url: https://github.com/opencontainers/runc/releases/download/v1.5.2/runc.amd64
+    sha256sum: 599f6f94ff8c5057241eff0d54c3c74f95c34935b6457b33fe545defc61e9488
 revision:
   dist: $STX_DIST
   GITREVCOUNT:
