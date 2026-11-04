@@ -1,3 +1,9 @@
+crictl (1.37.0) unstable; urgency=medium
+
+  * Up-rev crictl package for stx 14 release
+
+ -- rbanavas <rakeshkumarreddy.banavasi@windriver.com>  Wed, 04 Nov 2026 02:00:00 -0500
+
 crictl (1.34.0) unstable; urgency=medium
 
   * Up-rev crictl package for stx 12 release
