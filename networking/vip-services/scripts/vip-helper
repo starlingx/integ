@@ -1,0 +1,623 @@
+#!/bin/bash
+#
+# Copyright (c) 2026 Wind River Systems, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# vip-helper — native systemd helper for SM floating-IP (VIP) services.
+#
+# Replaces the OCF IPaddr2 resource agent for the 8 SM VIP services
+# (admin/oam/management/cluster-host x ipv4/ipv6). ONE shared helper serves ALL
+# services via a templated unit vip@<instance>.service — there is NEVER a
+# per-service branch; the helper branches only on *behaviour* (IPv4 vs IPv6,
+# real NIC vs lo).
+#
+# VERBS:
+#   start   <instance>   invoked by systemd ExecStart; params from ENV (unit
+#                        sourced EnvironmentFile=-/etc/default/vip-services/%i first)
+#   stop    <instance>   invoked by systemd ExecStop; params from ENV
+#   monitor <instance>   invoked by SM DIRECTLY (no systemd env) → MUST
+#                        self-source /etc/default/vip-services/<instance>
+#
+# EXIT CODES (OCF/LSB-compatible):
+#   0  success / present
+#   4  not run as root (start/stop)
+#   5  not Linux, or `ip` binary missing
+#   6  empty/garbage `ip` on a non-stop action; arp_count not a positive int;
+#      PRESENT-but-garbage/incomplete env file on monitor (real misconfig)
+#   7  monitor: address absent (NOT an error — the live-presence "down" signal);
+#      ALSO monitor when the address is present but vip@<instance>.service is not
+#      active (IP pre-added outside the unit, e.g. by puppet) — see unit_running;
+#      ALSO monitor when the env file is MISSING entirely:
+#      "not configured on this node yet" on an upgraded/rebooted standby →
+#      report absent so SM maps to 'disabled' instead of fencing the node
+#   other  internal failure → SM maps to "failed"
+#
+# PROVENANCE / UPSTREAM TRACKING:
+#   Scaled-down derivative of the IPaddr2 resource agent from resource-agents
+#   1:4.16.0-3+deb13u2 (base/cluster-resource-agents, trixie) plus the
+#   downstream ipaddr2_* patches carried there. Only the parts the SM VIPs
+#   use are kept: IPv4/IPv6, loopback, GARP/NA, DAD and the address label.
+#   There is no automatic tracking of upstream IPaddr2 changes. When the
+#   resource-agents package is bumped, re-check IPaddr2 (and its helpers
+#   findif.sh / ocf-shellfuncs) against this file.
+#
+set -u
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+readonly PROG="vip-helper"
+
+# Exit-code constants. The VALUES (0/2/4/5/6/7) are the OCF/LSB convention SM's
+# SERVICE_ACTION_RESULTS lookup expects and MUST be preserved; the NAMES are
+# intentionally non-OCF — this helper deliberately sheds the OCF framework
+# (no ocf-shellfuncs, no OCF_RESKEY_*). Only the numbers are a contract.
+readonly RC_OK=0
+readonly RC_ERR_ARGS=2
+readonly RC_ERR_PERM=4
+readonly RC_ERR_INSTALLED=5
+readonly RC_ERR_CONFIGURED=6
+readonly RC_NOT_RUNNING=7
+
+# Env-file location. Puppet writes this at config time.
+readonly ENV_DIR="/etc/default/vip-services"
+
+# Reused packaged senders (resource-agents). Verified install paths on the
+# trixie build: HA_BIN=/usr/libexec/heartbeat, HA_RSCTMP=/run/resource-agents.
+# These are plain C CLI tools (not OCF agents).
+readonly HA_BIN="/usr/libexec/heartbeat"
+readonly SENDARP="${HA_BIN}/send_arp"
+readonly SENDUA="${HA_BIN}/send_ua"
+
+# send_arp pidfile dir (= HA_RSCTMP). There are two historical send_arp
+# builds: only the libnet build honours -p and writes a pidfile; the
+# linux/arping build ignores it — so stop must NOT assume the pidfile exists.
+readonly SENDER_PIDDIR="/run/resource-agents"
+
+# GARP/NA cadence — pinned to match the agent.
+readonly ARP_INTERVAL_MS=200
+readonly DAD_WAIT_MAX=10          # IPv6 DAD: up to 10 x 1s
+
+# arp_count_refresh — agent OCF_RESKEY_arp_count_refresh_default=0. On every
+# monitor with the IP present, the agent calls `run_arp_sender refresh`, which
+# sends this many GARPs (0 = none). Our VIP env files never set it, so the
+# default 0 means refresh is a no-op — but we reproduce the path exactly so a
+# future non-zero value behaves like the agent.
+readonly ARP_COUNT_REFRESH_DEFAULT=0
+
+# IPv6 address label — agent's lvs_ipv6_addrlabel defaults TRUE (NOT off, despite
+# the "lvs_" name — it is gated only on this flag, NOT on lvs_support), value
+# default 99. So the agent adds `ip addrlabel add prefix <ip> label 99` on every
+# IPv6 start and removes it on stop. Copy exactly. (Our env file
+# never sets lvs_ipv6_addrlabel/_value, so defaults apply = enabled, label 99.)
+readonly IPV6_ADDRLABEL_ENABLED=true
+readonly IPV6_ADDRLABEL_VALUE=99
+
+# ---------------------------------------------------------------------------
+# Logging — OCF agent logs to syslog, not the unit journal. Use a stable tag
+# for `journalctl`/`logger` visibility.
+# ---------------------------------------------------------------------------
+log()  { logger -t "$PROG" -- "$*"; echo "$PROG: $*" >&2; }
+warn() { logger -t "$PROG" -p user.warning -- "$*"; echo "$PROG: WARN: $*" >&2; }
+err()  { logger -t "$PROG" -p user.err -- "$*"; echo "$PROG: ERROR: $*" >&2; }
+
+# ---------------------------------------------------------------------------
+# Environment / parameter sourcing
+# ---------------------------------------------------------------------------
+
+# monitor is exec'd by SM directly (no systemd), so it must load the env file
+# ITSELF from the <instance> argv. start/stop get the env pre-loaded by systemd
+# (EnvironmentFile) and must NOT re-parse (critical: monitor self-sources).
+source_env_file() {
+    local instance="$1"
+    local f="${ENV_DIR}/${instance}"
+    if [ ! -r "$f" ]; then
+        # Missing env file is a CONFIG error, not "absent" — fail (6), never 7.
+        err "env file $f missing/unreadable — misconfiguration, not absent"
+        return "$RC_ERR_CONFIGURED"
+    fi
+    # Parse ONLY the known bare keys as literal key=value lines. We deliberately
+    # do NOT `. "$f"` (that would execute arbitrary shell as root). `dc` IS used
+    # (the agent's link-down branch tolerates a down NIC only when dc=yes), and
+    # `arp_count_refresh` feeds the monitor GARP-refresh path (default 0).
+    local line key val
+    while IFS= read -r line || [ -n "$line" ]; do
+        # strip comments / blank lines / leading-trailing space
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -z "$line" ] && continue
+        case "$line" in
+            *=*) key="${line%%=*}"; val="${line#*=}" ;;
+            *)   continue ;;
+        esac
+        # strip surrounding quotes from the value, if any
+        val="${val%\"}"; val="${val#\"}"
+        val="${val%\'}"; val="${val#\'}"
+        case "$key" in
+            ip|cidr_netmask|nic|arp_count|preferred_lft|arp_count_refresh|dc) printf -v "$key" '%s' "$val" ;;
+            *)  warn "ignoring unknown key '$key' in $f" ;;
+        esac
+    done < "$f"
+    return "$RC_OK"
+}
+
+# Validate the parameters now in the environment. Mirrors the agent's early
+# exits.
+validate_params() {
+    local action="$1"
+    command -v ip >/dev/null 2>&1 || { err "ip binary missing"; return "$RC_ERR_INSTALLED"; }
+    [ "$(uname -s)" = "Linux" ] || { err "not Linux"; return "$RC_ERR_INSTALLED"; }
+
+    if [ "$action" != "stop" ]; then
+        [ -n "${ip:-}" ]           || { err "empty ip on $action"; return "$RC_ERR_CONFIGURED"; }
+        [ -n "${nic:-}" ]          || { err "empty nic on $action"; return "$RC_ERR_CONFIGURED"; }
+        [ -n "${cidr_netmask:-}" ] || { err "empty cidr_netmask on $action"; return "$RC_ERR_CONFIGURED"; }
+    fi
+    # arp_count must be a positive integer (arp_count=0 → rc 6, verified by testing)
+    if [ -n "${arp_count:-}" ]; then
+        case "$arp_count" in
+            ''|*[!0-9]*) err "arp_count not an integer: ${arp_count}"; return "$RC_ERR_CONFIGURED" ;;
+            0)           err "arp_count must be positive"; return "$RC_ERR_CONFIGURED" ;;
+        esac
+    fi
+    return "$RC_OK"
+}
+
+require_root() {
+    [ "$(id -u)" -eq 0 ] || { err "must run as root"; return "$RC_ERR_PERM"; }
+    return "$RC_OK"
+}
+
+# ---------------------------------------------------------------------------
+# Behaviour helpers (branch on family + lo, NEVER on service name)
+# ---------------------------------------------------------------------------
+
+# Family select from the address (IPv4 vs IPv6).
+ip_family() { case "${1:-}" in *:*) echo inet6 ;; *) echo inet ;; esac; }
+
+# Loopback test — matches the agent's `case $NIC in lo*)` exactly (any name
+# starting with "lo": lo, lo:0, lo1, …). Our collapsed-interface VIPs use plain
+# "lo", but copy the agent's glob so behaviour is bug-for-bug identical.
+is_loopback() { case "${1:-}" in lo*) return 0 ;; *) return 1 ;; esac; }
+
+# Presence test — IDENTICAL across start/stop/monitor so they agree on
+# "present". Match the literal " <ip>/<mask>" in `ip -o -f <fam> addr show`,
+# exclude ipsec*, IPv6 normalised first via `ip route get`.
+# Returns 0 present / 1 absent.
+address_present() {
+    local fam="$1" addr="$2" mask="$3" nic="$4"
+
+    # IPv6: normalise to the canonical RFC5952 form the kernel prints, exactly
+    # as ip_init does, so the literal grep matches (agent: `ip route get`).
+    if [ "$fam" = "inet6" ]; then
+        local sani
+        sani="$(ip route get "$addr" 2>/dev/null | awk '$1~/:/ {print $1} $2~/:/ {print $2}')"
+        [ -n "$sani" ] && addr="$sani"
+    fi
+
+    # find_interface: list addrs, match literal " <ip>/<mask>", take iface col,
+    # exclude ipsecN. NOTE the single leading space + exact "/<mask>" — a
+    # same-NIC different-prefix address therefore reads ABSENT (copy exactly).
+    local iface
+    iface="$(ip -o -f "$fam" addr show 2>/dev/null \
+             | grep " ${addr}/${mask}" \
+             | cut -d ' ' -f2 \
+             | grep -v '^ipsec[0-9][0-9]*$')"
+
+    [ -z "$iface" ] && return 1          # not served anywhere → absent
+
+    # ip_served "ok" iff the serving iface is the requested NIC.
+    local i
+    for i in $iface; do
+        [ "$i" = "$nic" ] && return 0
+    done
+    return 1                             # present elsewhere → absent for us
+}
+
+# Derive IPv4 broadcast the way findif does (findif.sh is OCF-bound, so it is
+# reimplemented inline here):
+#   1. find the kernel route on <nic> that matches <ip>/<mask>
+#      (e.g. "192.168.206.0/24 dev enp0s8 proto kernel scope link src 192.168.206.2"),
+#   2. take that route's src address (this node's own address on the subnet),
+#   3. copy the brd of that address.
+# Going through the route ties the VIP to its own subnet, so the result is right
+# when several subnets with the same prefix length share one NIC (e.g. mgmt and
+# cluster-host both /24 on enp0s8). No matching route or no brd -> echo nothing
+# and the caller omits `brd` (the agent passes "none" in that case). lo -> no brd.
+derive_broadcast() {
+    local fam="$1" nic="$2" mask="$3" addr="$4"
+    [ "$fam" = "inet" ] || return 0           # IPv6: no broadcast
+    is_loopback "$nic" && return 0            # lo: no broadcast
+
+    local src
+    src="$(ip -o -f inet route list match "${addr}/${mask}" dev "$nic" scope link 2>/dev/null \
+           | awk -v m="/${mask}" 'substr($1, length($1) - length(m) + 1) == m {
+                 for (i = 2; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }')"
+    [ -n "$src" ] || return 0
+
+    local brd
+    brd="$(ip -o -f inet addr show dev "$nic" 2>/dev/null \
+           | awk -v a="$src" '{ split($4, p, "/"); if (p[1] == a && $5 == "brd") { print $6; exit } }')"
+    [ -n "$brd" ] && echo "$brd"
+    return 0
+}
+
+# IPv4 gratuitous ARP, arp_count times, BACKGROUND, record PID for stop.
+# Reuse packaged send_arp (do NOT reimplement). Skipped on lo.
+announce_arp() {
+    local addr="$1" nic="$2" count="$3"
+    is_loopback "$nic" && { log "lo: skip ARP announce"; return 0; }
+
+    local sender="$SENDARP"
+    [ -x "$sender" ] || { err "send_arp not executable at $sender"; return "$RC_ERR_INSTALLED"; }
+    local pidfile="${SENDER_PIDDIR}/send_arp-${addr}"
+    mkdir -p "$SENDER_PIDDIR" 2>/dev/null
+
+    # agent build_arp_sender_cmd (send_arp build):
+    #   send_arp -i <interval> -r <count> -p <pidfile> <nic> <ip> auto not_used not_used
+    # arp_bg=true for IPv4 → background. send_arp (libnet) writes the pidfile.
+    log "announce: $sender -i $ARP_INTERVAL_MS -r $count -p $pidfile $nic $addr auto"
+    "$sender" -i "$ARP_INTERVAL_MS" -r "$count" -p "$pidfile" \
+              "$nic" "$addr" auto not_used not_used &
+    # Backgrounded into this process' (and thus the unit's) cgroup — the
+    # KillMode behaviour for the backgrounded send_arp under a oneshot unit
+    # must be verified by testing that all N GARPs egress after the unit
+    # reports active(exited). GARP is fire-and-forget → start does not wait.
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Link-state gate (copy of the downstream IPaddr2 agent patches: check_if_state + if_down +
+# ignore_lo_if_state). The patched agent, once the address IS present
+# (ip_served=ok), does NOT return success unconditionally — it additionally
+# checks the carrier/admin state of the NIC:
+#   * `ip link show <nic>` contains "state UP"  → present & healthy → 0
+#   * NIC is loopback (lo*)                      → always healthy   → 0
+#   * NIC is DOWN and dc=yes                      → tolerated        → 0 (logs)
+#   * NIC is DOWN and dc!=yes                     → NOT healthy      → caller
+#     maps to OCF_ERR_GENERIC (start) / OCF_NOT_RUNNING (monitor)
+# Returns 0 if the gate passes (healthy), 1 if it fails (NIC down, dc!=yes).
+# ---------------------------------------------------------------------------
+link_up() {
+    local nic="$1"
+    is_loopback "$nic" && return 0            # ignore_lo_if_state: lo always ok
+    ip link show "$nic" 2>/dev/null | grep -q "state UP"
+}
+
+link_state_gate() {
+    local nic="$1"
+    if link_up "$nic"; then
+        return 0
+    fi
+    # NIC is down (and not lo). Agent: tolerate only when dc=yes.
+    if [ "${dc:-}" = "yes" ]; then
+        log "NIC ${nic} is DOWN (dc=yes — tolerated, copy of if_down patch)"
+        return 0
+    fi
+    return 1
+}
+
+# run_arp_refresh — COPY of the agent's `run_arp_sender refresh` call that
+# ip_monitor makes on every present audit. The agent uses arp_count_refresh
+# (default 0) and LOGLEVEL=debug; with 0 it returns immediately (no GARP). We
+# reproduce the same: send arp_count_refresh GARPs (skip when 0 or on lo),
+# backgrounded like the agent's arp_bg path. Read-only w.r.t. the address.
+run_arp_refresh() {
+    local addr="$1" nic="$2"
+    local count="${arp_count_refresh:-$ARP_COUNT_REFRESH_DEFAULT}"
+    case "$count" in ''|*[!0-9]*) count=0 ;; esac
+    [ "$count" -eq 0 ] && return 0            # agent: ARP_COUNT -eq 0 → return
+    is_loopback "$nic" && return 0            # no GARP on lo
+    local sender="$SENDARP"
+    [ -x "$sender" ] || { warn "send_arp missing at $sender — skip refresh"; return 0; }
+    local pidfile="${SENDER_PIDDIR}/send_arp-${addr}"
+    mkdir -p "$SENDER_PIDDIR" 2>/dev/null
+    log "refresh: $sender -i $ARP_INTERVAL_MS -r $count -p $pidfile $nic $addr auto"
+    "$sender" -i "$ARP_INTERVAL_MS" -r "$count" -p "$pidfile" \
+              "$nic" "$addr" auto not_used not_used &
+    return 0
+}
+
+wait_dad() {
+    local fam="$1" addr="$2" mask="$3" nic="$4"
+    [ "$fam" = "inet6" ] || return 0          # DAD is IPv6-only
+    # Kernel flags the addr 'tentative' until DAD completes, 'dadfailed' on
+    # collision. Agent run_send_ua: loop up to 10 x 1s. (copy exactly)
+    local i ipstatus
+    for i in $(seq 1 "$DAD_WAIT_MAX"); do
+        ipstatus="$(ip -o -f inet6 addr show dev "$nic" to "${addr}/${mask}" 2>/dev/null)"
+        case "$ipstatus" in
+            *dadfailed*) err "IPv6 address collision ${addr} [DAD]"; return 1 ;;
+            *tentative*) sleep 1; continue ;;
+            *)           return 0 ;;           # settled (or already gone)
+        esac
+    done
+    return 0                                   # agent proceeds after the loop
+}
+
+announce_ua() {
+    local addr="$1" mask="$2" nic="$3" count="$4"
+    is_loopback "$nic" && { log "lo: skip NA announce"; return 0; }
+
+    local sendua="$SENDUA"
+    if [ ! -x "$sendua" ]; then
+        # agent only runs send_ua `if [ -x $SENDUA ]` — absent → skip, not fail.
+        warn "send_ua not found at $sendua — skipping IPv6 NA (matches agent -x guard)"
+        return 0
+    fi
+
+    # agent run_send_ua (foreground): send_ua <opts> -i <interval> -c <count>
+    #   <ip> <prefix> <nic>; a non-zero rc FAILS start (verified).
+    log "announce: $sendua -i $ARP_INTERVAL_MS -c $count $addr $mask $nic"
+    "$sendua" -i "$ARP_INTERVAL_MS" -c "$count" "$addr" "$mask" "$nic"
+    return $?
+}
+
+# Kill a running ARP sender if its pidfile exists, then remove it. Matters on a
+# fast swact. Must NOT assume the pidfile exists (linux send_arp build).
+# Sender cleanup is mandatory and helper-owned.
+kill_sender() {
+    local addr="$1"
+    local pidfile="${SENDER_PIDDIR}/send_arp-${addr}"
+    if [ -f "$pidfile" ]; then
+        local p; p="$(cat "$pidfile" 2>/dev/null)"
+        [ -n "$p" ] && kill "$p" 2>/dev/null
+        rm -f "$pidfile"
+    fi
+    return 0
+}
+
+# IPv6 address label — agent add_ipv6_addrlabel / delete_ipv6_addrlabel. Agent
+# does this for inet6 when lvs_ipv6_addrlabel is true (DEFAULT true). add logs +
+# warns-on-failure (non-fatal); del ignores errors. Copy exactly.
+add_ipv6_addrlabel() {
+    local addr="$1"
+    [ "$IPV6_ADDRLABEL_ENABLED" = "true" ] || return 0
+    log "addrlabel: ip addrlabel add prefix ${addr} label ${IPV6_ADDRLABEL_VALUE}"
+    ip addrlabel add prefix "$addr" label "$IPV6_ADDRLABEL_VALUE" \
+        || warn "ip addrlabel add prefix ${addr} label ${IPV6_ADDRLABEL_VALUE} failed"
+    return 0
+}
+
+delete_ipv6_addrlabel() {
+    local addr="$1"
+    [ "$IPV6_ADDRLABEL_ENABLED" = "true" ] || return 0
+    # agent: "an error can be ignored"
+    ip addrlabel del prefix "$addr" label "$IPV6_ADDRLABEL_VALUE" 2>/dev/null
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Verbs
+# ---------------------------------------------------------------------------
+
+# start — invoked by systemd ExecStart; params already in ENV.
+do_start() {
+    require_root   || return $?
+    validate_params start || return $?
+
+    local fam; fam="$(ip_family "$ip")"
+    local nic="${nic:?}" mask="${cidr_netmask:?}"
+    local count="${arp_count:-7}"
+
+    # 1. Presence check (idempotent) — present → NO re-announce (COPY). But the
+    #    patched agent (check_if_state/if_down/ignore_lo_if_state) does NOT
+    #    return success just because the addr is present: it gates on NIC link
+    #    state (lo always ok; UP ok; DOWN ok only if dc=yes, else ERR_GENERIC).
+    if address_present "$fam" "$ip" "$mask" "$nic"; then
+        if link_state_gate "$nic"; then
+            log "start: ${ip}/${mask} already on ${nic} — no re-announce"
+            return "$RC_OK"
+        fi
+        err "start: ${ip}/${mask} present on ${nic} but link DOWN (dc!=yes)"
+        return 1                              # agent: OCF_ERR_GENERIC
+    fi
+
+    # 2. Add the address (scope host iff lo; preferred_lft IPv6 only; brd IPv4).
+    #    IPv6: agent adds the address label FIRST (inside add_interface, before
+    #    `addr add`) when lvs_ipv6_addrlabel is true (default). Copy that order.
+    [ "$fam" = "inet6" ] && add_ipv6_addrlabel "$ip"
+    local brd=""; brd="$(derive_broadcast "$fam" "$nic" "$mask" "$ip")"
+    local -a addcmd=(ip -f "$fam" addr add "${ip}/${mask}")
+    [ -n "$brd" ] && addcmd+=(brd "$brd")
+    addcmd+=(dev "$nic")
+    is_loopback "$nic" && addcmd+=(scope host)
+    # IPv6: agent ALWAYS appends `preferred_lft <value>` (default "forever" when
+    # unset — OCF_RESKEY_preferred_lft_default). Copy exactly: default to forever
+    # so the command matches even if the env file omits the key. IPv4 ignores it
+    # (agent only emits preferred_lft under FAMILY=inet6), even though sm.pp may
+    # pass preferred_lft=forever to mgmt/cluster-host IPv4 — dropped by both.
+    if [ "$fam" = "inet6" ]; then
+        addcmd+=(preferred_lft "${preferred_lft:-forever}")
+    fi
+    log "add: ${addcmd[*]}"
+    if ! "${addcmd[@]}"; then
+        err "failed to add ${ip}/${mask} on ${nic}"
+        return 1
+    fi
+
+    # 3. Bring the link up (COPY — keep the side effect). Link-down tolerance:
+    #    a failure here is logged, never fails start (agent behaviour).
+    ip link set dev "$nic" up || warn "link set up ${nic} failed (tolerated)"
+
+    # Confirm the add actually took (agent re-checks ip_served == ok).
+    if ! address_present "$fam" "$ip" "$mask" "$nic"; then
+        err "address ${ip}/${mask} not present on ${nic} after add"
+        return 1
+    fi
+
+    # 4. Announce (skip on lo).
+    if [ "$fam" = "inet" ]; then
+        announce_arp "$ip" "$nic" "$count" || return $?
+    else
+        if ! wait_dad "$fam" "$ip" "$mask" "$nic"; then
+            # dadfailed → delete the address and FAIL start (copy exactly).
+            ip -f inet6 addr del "${ip}/${mask}" dev "$nic" 2>/dev/null \
+                || warn "could not delete ${ip} after DAD failure"
+            err "IPv6 DAD failed for ${ip} on ${nic}"
+            return 1
+        fi
+        announce_ua "$ip" "$mask" "$nic" "$count" || {
+            err "IPv6 NA send failed — failing start (copy exact)"
+            return 1
+        }
+    fi
+
+    # Final gate — mirrors the agent's last `ip link ... state UP || NIC=lo`
+    # check (if_down makes it dc-aware). A freshly-added addr on a DOWN real NIC
+    # with dc!=yes is ERR_GENERIC; lo / UP / dc=yes → success.
+    if link_state_gate "$nic"; then
+        log "start: ${ip}/${mask} on ${nic} ok"
+        return "$RC_OK"
+    fi
+    err "start: ${ip}/${mask} added on ${nic} but link DOWN (dc!=yes)"
+    return 1                                  # agent: OCF_ERR_GENERIC
+}
+
+# stop — invoked by systemd ExecStop; params in ENV.
+do_stop() {
+    require_root || return $?
+    # Note: stop tolerates empty ip (validate_params skips the ip check on stop).
+    validate_params stop || return $?
+
+    local fam; fam="$(ip_family "${ip:-}")"
+    local nic="${nic:-}" mask="${cidr_netmask:-}"
+
+    # 1. Kill any running ARP sender first (fast-swact MAC advertisement).
+    kill_sender "${ip:-}"
+
+    # stop with no ip configured: nothing to delete (agent tolerates on stop).
+    if [ -z "${ip:-}" ] || [ -z "$mask" ] || [ -z "$nic" ]; then
+        log "stop: incomplete params (ip/mask/nic) — nothing to remove"
+        return "$RC_OK"
+    fi
+
+    # 2. Presence check — absent (or vanished NIC) → exit 0 (idempotent).
+    if ! address_present "$fam" "$ip" "$mask" "$nic"; then
+        log "stop: ${ip}/${mask} already absent — nothing to do"
+        return "$RC_OK"
+    fi
+
+    # 3. Delete the address; failure → non-zero.
+    if ! ip -f "$fam" addr delete "${ip}/${mask}" dev "$nic"; then
+        err "unable to remove ${ip}/${mask} from ${nic}"
+        return 1
+    fi
+    # IPv6: agent delete_interface removes the address label AFTER the addr
+    # delete when lvs_ipv6_addrlabel is true (default). Error ignored. Copy.
+    [ "$fam" = "inet6" ] && delete_ipv6_addrlabel "$ip"
+    log "stop: ${ip}/${mask} removed from ${nic}"
+    return "$RC_OK"
+}
+
+# unit_running <instance> — is vip@<instance>.service active (or starting)?
+#   0  active / activating / reloading  (the unit owns the VIP)
+#   1  inactive / failed / deactivating (the unit does NOT own the VIP)
+#   2  could not determine (bad instance, systemctl missing/timeout) — the caller
+#      falls back to the IP-only result so a systemd hiccup cannot fail a VIP.
+# Why: the VIP is also added outside the unit (puppet pre-adds it on a fresh
+# install / simplex). Presence of the IP alone must not make SM adopt the
+# service as enabled-active, otherwise the unit is never started and a later
+# SM disable (systemctl stop on an inactive unit) is a no-op that leaves the IP.
+unit_running() {
+    local instance="$1" st
+    case "$instance" in
+        ''|*[!A-Za-z0-9_-]*) return 2 ;;
+    esac
+    [ -x /usr/bin/systemctl ] || return 2
+    st="$(timeout 3 /usr/bin/systemctl is-active "vip@${instance}.service" 2>/dev/null)"
+    case "$st" in
+        active|activating|reloading)    return 0 ;;
+        inactive|failed|deactivating)   return 1 ;;
+        *)                              return 2 ;;
+    esac
+}
+
+# monitor — invoked by SM DIRECTLY. Live-presence probe. Self-sources the env
+# file (no systemd env). Same as the patched agent's ip_monitor "ok" arm, plus one
+# deliberate addition: the unit-state gate (unit_running) after the address check:
+#   ip_served=ok → run_arp_sender refresh → (state UP || lo) ? 0 : (dc=yes ? 0 : 7)
+#   ip_served=no → 7
+# The refresh (arp_count_refresh, default 0) is the only write-ish action and is
+# a no-op under our config; everything else is read-only.
+do_monitor() {
+    local instance="$1"
+    [ -n "$instance" ] || { err "monitor requires <instance>"; return "$RC_ERR_ARGS"; }
+
+    # A MISSING env file on the monitor path is "not
+    # configured on this node yet", NOT a hard misconfig. On a freshly
+    # upgraded/rebooted STANDBY the puppet config-apply that writes
+    # /etc/default/vip-services/<instance> is gated on DRBD/NFS hieradata that may not be
+    # mounted yet when SM runs its first audits; returning 6 there made SM
+    # reach max action failures and mtce fence a healthy node (fence loop).
+    # Return 7 (absent) instead so SM maps it to 'disabled' (clean standby);
+    # the next audit after puppet writes the file resolves normally, and
+    # swact-to-active raises the VIP. Puppet remains the sole owner of params
+    # (we neither write nor invent them here). start/stop keep the strict (6)
+    # behaviour via source_env_file — a VIP cannot be raised with no params.
+    if [ ! -r "${ENV_DIR}/${instance}" ]; then
+        log "monitor: env file ${ENV_DIR}/${instance} not present yet — reporting absent (7), not misconfig"
+        return "$RC_NOT_RUNNING"
+    fi
+
+    # Self-source — a PRESENT-but-garbage/incomplete env is still a real
+    # misconfig → 6 (failed), NOT 7.
+    source_env_file "$instance" || return $?     # returns 6 on garbage/unreadable
+    validate_params monitor || return $?         # ip/nic unset → 6; no ip → 5/6
+
+    local fam; fam="$(ip_family "$ip")"
+    if ! address_present "$fam" "$ip" "${cidr_netmask}" "${nic}"; then
+        return "$RC_NOT_RUNNING"  # 7 — absent / other NIC / different prefix
+    fi
+
+    # Present on the NIC. The IP alone is not proof SM started the service: also
+    # require vip@<instance> to be active (see unit_running). Inactive unit with
+    # the IP present = pre-added by puppet / left behind -> report absent (7) so
+    # SM keeps the service disabled and the later enable really starts the unit.
+    unit_running "$instance"
+    case $? in
+        1)  log "monitor: ${ip}/${cidr_netmask} present on ${nic} but vip@${instance}.service is not active — reporting not running (7)"
+            return "$RC_NOT_RUNNING" ;;
+        2)  warn "monitor: cannot determine vip@${instance}.service state — using IP presence only" ;;
+    esac
+
+    # Present (ip_served=ok). GARP refresh exactly as the agent does
+    # (arp_count_refresh GARPs, default 0 = none).
+    run_arp_refresh "$ip" "$nic"
+
+    # Link-state gate (check_if_state/if_down/ignore_lo_if_state).
+    if link_state_gate "$nic"; then
+        return "$RC_OK"           # 0 — present and (UP | lo | dc=yes)
+    fi
+    log "monitor: ${ip}/${cidr_netmask} present on ${nic} but link DOWN (dc!=yes)"
+    return "$RC_NOT_RUNNING"      # 7 — present but NIC down, dc!=yes (copy)
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+usage() {
+    cat >&2 <<EOF
+usage: $PROG {start|stop|monitor} [<instance>]
+  start   — invoked by systemd ExecStart (params from EnvironmentFile)
+  stop    — invoked by systemd ExecStop  (params from EnvironmentFile)
+  monitor — invoked by SM directly; self-sources ${ENV_DIR}/<instance>
+EOF
+    return "$RC_ERR_ARGS"
+}
+
+main() {
+    local verb="${1:-}"
+    local instance="${2:-}"
+    case "$verb" in
+        start)   do_start   ;;
+        stop)    do_stop    ;;
+        monitor) do_monitor "$instance" ;;
+        *)       usage      ;;
+    esac
+}
+
+main "$@"
+exit $?

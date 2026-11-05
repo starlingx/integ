@@ -97,6 +97,7 @@ networking/lldpd
 networking/net-tools
 networking/openvswitch
 networking/ovs-access-monitor
+networking/vip-services
 ostree/initramfs-ostree
 ostree/mttyexec
 ostree/ostree

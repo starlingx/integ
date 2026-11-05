@@ -1,0 +1,7 @@
+vip-services (1.0.0) unstable; urgency=medium
+
+  * Initial packaging for StarlingX. Templated systemd unit (vip@.service)
+    and native helper (vip-helper) for SM-managed floating IPs, replacing the
+    OCF IPaddr2 resource agent.
+
+ -- StarlingX Developers <starlingx-discuss@lists.starlingx.io>  Mon, 03 Nov 2026 21:00:00 -0500
