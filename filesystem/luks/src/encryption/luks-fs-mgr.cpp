@@ -322,10 +322,11 @@ bool createVaultFile(const string &modifiedVaultFile, int vaultSize) {
 bool setupLUKSEncryption(const string &modifiedVaultFile,
                          const string &passphrase) {
     log("Encrypting LUKS Volume", LOG_INFO);
-    string command = "echo -n \"" + string(passphrase) +
-                     "\" | cryptsetup luksFormat " +
-                     string(modifiedVaultFile) + " -";
-    int status = system(command.c_str());
+    // The passphrase is piped to cryptsetup's stdin, never put on a
+    // command line.
+    int status = cryptsetupWithPassphrase("luksFormat",
+                                          string(modifiedVaultFile),
+                                          passphrase);
     // Cryptsetup returns 0 on success and a non-zero value on error.
     // Return codes on failure:
     // 1 wrong parameters, 2 no permission (badpassphrase),
@@ -355,10 +356,9 @@ bool setupLUKSEncryption(const string &modifiedVaultFile,
 bool openLUKSVolume(const string &modifiedVaultFile, const char *volName,
                     const string &passphrase) {
     log("Unsealing LUKS Volume", LOG_INFO);
-    string command = "echo -n \"" + string(passphrase) +
-                     "\" | cryptsetup luksOpen " +
-                     string(modifiedVaultFile) + " " + string(volName);
-    int status = system(command.c_str());
+    int status = cryptsetupWithPassphrase("luksOpen",
+                                          string(modifiedVaultFile) + " " +
+                                          string(volName), passphrase);
     // Cryptsetup returns 0 on success and a non-zero value on error.
     // Return codes on failure:
     // 1 wrong parameters, 2 no permission (badpassphrase),
@@ -396,15 +396,11 @@ bool openLUKSVolume(const string &modifiedVaultFile, const char *volName,
 int openLUKSVolumeWithStatus(const string &modifiedVaultFile,
                              const char *volName,
                              const string &passphrase) {
-    string command = "echo -n \"" + string(passphrase) +
-                     "\" | cryptsetup luksOpen " +
-                     string(modifiedVaultFile) + " " + string(volName);
-    int status = system(command.c_str());
-    // system() returns the wait status; extract the exit code
-    if (WIFEXITED(status)) {
-        return WEXITSTATUS(status);
-    }
-    return -1;  // abnormal termination (signal, etc.)
+    // Returns the cryptsetup exit code, or -1 on abnormal termination
+    // (signal, command not started).
+    return cryptsetupWithPassphrase("luksOpen",
+                                    string(modifiedVaultFile) + " " +
+                                    string(volName), passphrase);
 }
 /* ***********************************************************************
  *
@@ -644,9 +640,8 @@ bool increaseVaultSize(const char* vaultFile, int defaultSize) {
  * ************************************************************************/
 bool resizeLUKSVolume(const char* volName, const char* passphrase) {
     log("Resizing LUKS Volume", LOG_INFO);
-    string resize_command = "echo -n \"" + string(passphrase) +
-                  "\" | /usr/sbin/cryptsetup resize " + string(volName) + " -";
-    if (system(resize_command.c_str()) != 0) {
+    if (cryptsetupWithPassphrase("resize", string(volName),
+                                 string(passphrase)) != 0) {
         log("Error resizing the LUKS volume.", LOG_ERR);
         return false;
     }
@@ -1199,20 +1194,20 @@ bool addPassphraseKeyslot(const string &vaultFile,
     }
     close(fd);
 
-    // Authenticate with the existing passphrase via stdin ("--key-file -").
-    string cmd = "echo -n \"" + oldPass + "\" | cryptsetup luksAddKey " +
-                 vaultFile + " " + newKeyPath + " --key-file -";
-    int status = system(cmd.c_str());
+    // Authenticate with the existing passphrase via stdin ("--key-file=-").
+    int status = cryptsetupWithPassphrase("luksAddKey",
+                                          vaultFile + " " + newKeyPath,
+                                          oldPass);
 
     unlink(newKeyPath.c_str());
 
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+    if (status == 0) {
         log("Successfully added new passphrase keyslot.", LOG_INFO);
         return true;
     }
 
     log("Failed to add new passphrase keyslot. cryptsetup exit code: " +
-        to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1), LOG_ERR);
+        to_string(status), LOG_ERR);
     return false;
 }
 /* ***********************************************************************
@@ -1367,15 +1362,12 @@ void removeLegacyKeyslot(const string &vaultFile,
 
     // Use cryptsetup luksRemoveKey which finds and removes the keyslot
     // matching the provided passphrase. The passphrase is piped via stdin
-    // ("--key-file -") so it never appears on a command line, matching the
+    // ("--key-file=-") so it never appears on a command line, matching the
     // pattern used elsewhere in this file.
-    string cmd = "echo -n \"" + legacyPassphrase +
-                 "\" | cryptsetup luksRemoveKey " + vaultFile +
-                 " --key-file -";
-    int status = system(cmd.c_str());
+    int exitCode = cryptsetupWithPassphrase("luksRemoveKey", vaultFile,
+                                            legacyPassphrase);
 
-    if (WIFEXITED(status)) {
-        int exitCode = WEXITSTATUS(status);
+    if (exitCode >= 0) {
         if (exitCode == 0) {
             log("Legacy LUKS keyslot removed successfully.", LOG_INFO);
             markLegacyKeyslotRemoved();

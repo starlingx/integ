@@ -59,6 +59,21 @@ g++ -std=c++14 --coverage -fprofile-arcs -ftest-coverage \
     -c "$TEST_DIR/mock_system.cpp" \
     -o "$BUILD_DIR/mock_system.o" 2>&1
 
+# ── TPM utility tests (clearSensitiveString, cryptsetupWithPassphrase,
+#    generateHwidPassphrase, readRandomBytes, owner auth read, detectTPM) ──
+
+echo "=== Building TPM utility tests ==="
+g++ -std=c++14 --coverage -fprofile-arcs -ftest-coverage \
+    -I"$SRC_DIR" \
+    -o "$BUILD_DIR/test_tpm_utils" \
+    "$TEST_DIR/test_tpm_utils.cpp" \
+    "$SRC_DIR/PassphraseGenerator.cpp" \
+    "$BUILD_DIR/mock_system.o" 2>&1
+
+echo "=== Running TPM utility tests ==="
+cd "$BUILD_DIR"
+./test_tpm_utils 2>&1 | tee -a "$OUT_DIR/coverage_c_test_results.txt"
+
 echo "=== Building luks-fs-mgr tests ==="
 # Compile luks-fs-mgr.cpp as object with main renamed
 g++ -std=c++14 --coverage -fprofile-arcs -ftest-coverage \

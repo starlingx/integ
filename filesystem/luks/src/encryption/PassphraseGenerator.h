@@ -59,6 +59,27 @@ class TPMPassphraseGenerator : public PassphraseGenerator {
     void clearSensitiveString(std::string &s);
 };
 
+// Overwrite the contents of a string holding a secret with zeros, in a way
+// the compiler cannot optimise away, and empty it.
+void clearSensitiveString(std::string &s);
+
+// Run "cryptsetup <subcommand> <args> --key-file=-" with the passphrase
+// written to the command's stdin, so the passphrase never appears on a
+// command line (visible in the process list). Returns the cryptsetup exit
+// code, or -1 if the command could not be started or ended abnormally.
+int cryptsetupWithPassphrase(const std::string &subcommand,
+                             const std::string &args,
+                             const std::string &passphrase);
+
+// Compute the HWID passphrase for a variant: HWID_SystemUUID is
+// SHA256(system-uuid); HWID_Firmware is the legacy SHA256(system-uuid +
+// baseboard-serial + chassis-serial), used only to open existing volumes.
+bool generateHwidPassphrase(PassphraseMechanism variant,
+                            std::string &passphrase);
+
+// Fill bytes with exactly count random bytes read from /dev/urandom.
+bool readRandomBytes(std::string &bytes, int count);
+
 class PassphraseGeneratorFactory {
  public:
     static std::unique_ptr<PassphraseGenerator>
