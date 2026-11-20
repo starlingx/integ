@@ -196,17 +196,87 @@ void test_hwid_uuid_variant_uses_uuid_only() {
     reset_env();
     std::string p;
     ASSERT_TRUE(generateHwidPassphrase(HWID_SystemUUID, p));
-    /* only one dmidecode (system-uuid) is run, then sha256sum */
-    ASSERT_EQ(mock_get_popen_count(), 2);
-    ASSERT_STR_CONTAINS(mock_get_last_popen_cmd(), "sha256sum");
+    /* only one dmidecode (system-uuid) runs through popen; the hash is
+       computed by sha256sum without a shell */
+    ASSERT_EQ(mock_get_popen_count(), 1);
+    ASSERT_STR_CONTAINS(mock_get_last_popen_cmd(), "dmidecode -s system-uuid");
+    ASSERT_EQ(mock_get_system_count(), 0);
 }
 
 void test_hwid_legacy_variant_uses_three_values() {
     reset_env();
     std::string p;
     ASSERT_TRUE(generateHwidPassphrase(HWID_Firmware, p));
-    /* system-uuid, baseboard-serial, chassis-serial, then sha256sum */
-    ASSERT_EQ(mock_get_popen_count(), 4);
+    /* system-uuid, baseboard-serial and chassis-serial via popen */
+    ASSERT_EQ(mock_get_popen_count(), 3);
+    ASSERT_STR_CONTAINS(mock_get_last_popen_cmd(),
+                        "dmidecode -s chassis-serial-number");
+    ASSERT_EQ(mock_get_system_count(), 0);
+}
+
+/* The passphrase must be byte for byte what the old
+   'echo -n "<value>" | sha256sum' gave, or existing vaults stop opening:
+   "<64 hex>  -". The expected values were produced with
+   printf '%s' "<value>" | sha256sum. */
+void test_hwid_uuid_bytes_match_old_formula() {
+    reset_env();
+    setenv("MOCK_POPEN_DATA", "UUID-SECRET-123\n", 1);
+    std::string p;
+    ASSERT_TRUE(generateHwidPassphrase(HWID_SystemUUID, p));
+    ASSERT_EQ(p, std::string("468885b5b1aa30d3dcd99854ff10554cea35de538c0f3d3"
+                             "de0c7b5a70afbf29c  -"));
+    ASSERT_EQ(p.size(), (size_t)67);
+}
+
+void test_hwid_legacy_bytes_match_old_formula() {
+    reset_env();
+    setenv("MOCK_POPEN_SEQ",
+           "UUID-SECRET-123\n|BOARD-456\n|CHASSIS-789\n", 1);
+    std::string p;
+    ASSERT_TRUE(generateHwidPassphrase(HWID_Firmware, p));
+    ASSERT_EQ(p, std::string("e02c7192f6b3c69d01fb74db4fd36d8f65c2bac2e4a2692"
+                             "a9d6686e323c0327d  -"));
+}
+
+void test_hwid_values_never_on_a_command_line() {
+    /* Every command the generators start goes through popen() or system()
+       in the mock. None of them may carry the hardware values. */
+    reset_env();
+    setenv("MOCK_POPEN_SEQ",
+           "UUID-SECRET-123\n|BOARD-456\n|CHASSIS-789\n", 1);
+    std::string p;
+    ASSERT_TRUE(generateHwidPassphrase(HWID_Firmware, p));
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_popen_cmd(), "UUID-SECRET");
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_popen_cmd(), "BOARD-456");
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_popen_cmd(), "CHASSIS-789");
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_popen_cmd(), "echo");
+    ASSERT_EQ(mock_get_system_count(), 0);
+
+    reset_env();
+    setenv("MOCK_POPEN_DATA", "UUID-SECRET-123\n", 1);
+    ASSERT_TRUE(generateHwidPassphrase(HWID_SystemUUID, p));
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_popen_cmd(), "UUID-SECRET");
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_popen_cmd(), "echo");
+}
+
+void test_hwid_empty_uuid_still_hashes() {
+    /* dmidecode giving nothing behaved like this before: hash of "" */
+    reset_env();
+    setenv("MOCK_POPEN_DATA", "\n", 1);
+    std::string p;
+    ASSERT_TRUE(generateHwidPassphrase(HWID_SystemUUID, p));
+    ASSERT_EQ(p, std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934"
+                             "ca495991b7852b855  -"));
+}
+
+void test_hwid_value_with_shell_characters_is_hashed_raw() {
+    /* Raw bytes go to sha256sum; nothing is interpreted by a shell. */
+    reset_env();
+    setenv("MOCK_POPEN_DATA", "a\"$(id)`x`;b\n", 1);
+    std::string p;
+    ASSERT_TRUE(generateHwidPassphrase(HWID_SystemUUID, p));
+    ASSERT_EQ(p, std::string("0af595a17b8350e0a24af3249ce25a14e16259650581c07"
+                             "ac3a4eee1718a2a0e  -"));
 }
 
 void test_hwid_rejects_non_hwid_variant() {
@@ -445,6 +515,11 @@ int main() {
 
     test_hwid_uuid_variant_uses_uuid_only();
     test_hwid_legacy_variant_uses_three_values();
+    test_hwid_uuid_bytes_match_old_formula();
+    test_hwid_legacy_bytes_match_old_formula();
+    test_hwid_values_never_on_a_command_line();
+    test_hwid_empty_uuid_still_hashes();
+    test_hwid_value_with_shell_characters_is_hashed_raw();
     test_hwid_rejects_non_hwid_variant();
     test_hwid_fails_when_popen_fails();
 
