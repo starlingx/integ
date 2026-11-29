@@ -1,3 +1,11 @@
+golang-github-containernetworking-plugins (1.10.0) unstable; urgency=medium
+
+  * Updated for stx debian packaging
+  * Upstream removed vendor/, rebuild it from upstream module tarballs
+    in dl_hook
+
+ --  Rakesh Boya <boya.Rakesh@windriver.com>  Sun, 29 Nov 2026 07:29:14 -0500
+
 golang-github-containernetworking-plugins (1.9.1) unstable; urgency=medium
 
   * Updated for stx debian packaging
