@@ -1,15 +1,15 @@
 ---
 debname: kubectl-cert-manager
-debver: 2.4.1-1
+debver: 2.6.2-1
 src_path: null
 dl_files:
   cmctl-linux-amd64.tar.gz:
     topdir: null
-    url: https://github.com/cert-manager/cmctl/releases/download/v2.4.1/cmctl_linux_amd64.tar.gz
-    md5sum: 1f73a74fd303d8865af29ce2f88ad3c6
-    sha256sum: 78e66db213d95604e9072c34d3424d3667cbc92fc852e8e39acb6942742cb7e5
+    url: https://github.com/cert-manager/cmctl/releases/download/v2.6.2/cmctl_linux_amd64.tar.gz
+    md5sum: f658d72bbb39cedc9cf3019069ab4b25
+    sha256sum: 8f7f92e28cfc506cd90a97976cb443f2e0f54136cbd4e7bbcf890b6b5ee53511
 revision:
   dist: $STX_DIST
   GITREVCOUNT:
-    BASE_SRCREV: fd88bc4684bebbdb5ed9593e6e05749ccb8109fc
+    BASE_SRCREV: c87fa5805a18bfc61687ba892debed34a1a762e5
     SRC_DIR: ${MY_REPO}/stx/integ/kubernetes/plugins/kubectl-cert-manager
