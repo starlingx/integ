@@ -1224,7 +1224,7 @@ static void handle_gnss_source_down(AppState *state)
 }
 
 /**
- * handle_gnss_source_up - ts2phc recovered: restore REF4P as a selectable input.
+ * handle_gnss_source_up - ts2phc is alive: make sure REF4P is a selectable input.
  * @state: Application state
  *
  * Re-enable REF4P to SELECTABLE on BOTH DPLL devices (PPS + EEC — the mirror of
@@ -1242,13 +1242,15 @@ static void handle_gnss_source_down(AppState *state)
  * STATIC_PARAMS_FROM_CONFIG in the shipped SW_BASED build, and the DPLL pin
  * state only echoes what we last wrote.
  *
- * No-demote guard (PPS): skip the PPS write if REF4P is already SELECTABLE or
- * CONNECTED — CONNECTED means the DPLL has already selected it (strictly "more
- * enabled"; must not be demoted). pin_states[GNSS_REF4P] is the PPS-engine state
- * (update_pin_states reads the PPS device). On the EEC, this handler only runs
- * on the ts2phc down->up edge, i.e. after handle_gnss_source_down disconnected
- * the EEC REF4P, so the EEC pin is DISCONNECTED here and SELECTABLE is the
- * correct restore (dpll_pin_set_state short-circuits if already selectable).
+ * Called on the ts2phc down->up edge, and once per process on the first alive
+ * probe (the pin state lives in the DPLL and survives a dpll-mgr restart, so a
+ * new process may find REF4P left DISCONNECTED by an earlier one). Each device
+ * is written only if its live REF4P state is neither SELECTABLE nor CONNECTED:
+ * CONNECTED means the DPLL has already selected it (strictly "more enabled"; must
+ * not be demoted), and dpll_pin_set_state() only short-circuits a set to the
+ * exact same state, so the guard must be explicit. pin_states[GNSS_REF4P] holds
+ * the per-engine live state (refreshed by update_pin_states() below). A healthy
+ * start therefore writes nothing.
  */
 static void handle_gnss_source_up(AppState *state)
 {
@@ -1257,18 +1259,26 @@ static void handle_gnss_source_up(AppState *state)
 
     update_pin_states(state, state->dpll_sock);
     enum dpll_pin_state pps_live = state->pin_states[GNSS_REF4P].pps_state;
+    enum dpll_pin_state eec_live = state->pin_states[GNSS_REF4P].eec_state;
+    bool pps_off = pps_live != DPLL_PIN_STATE_SELECTABLE &&
+                   pps_live != DPLL_PIN_STATE_CONNECTED;
+    bool eec_off = eec_live != DPLL_PIN_STATE_SELECTABLE &&
+                   eec_live != DPLL_PIN_STATE_CONNECTED;
 
-    pr_info("Enabling GNSS pin REF4P (both DPLL devices): ts2phc alive again\n");
+    if (!pps_off && !eec_off)
+        return;     /* already a valid candidate / active reference on both */
+
+    pr_info("Enabling GNSS pin REF4P (%s%s%s): ts2phc alive\n",
+            pps_off ? "PPS" : "", (pps_off && eec_off) ? " + " : "",
+            eec_off ? "EEC" : "");
     /* Both device IDs are always valid here (resolved at startup); do NOT guard
      * on `if (device_id)` — the EEC device id is legitimately 0. */
-    /* PPS device: re-enable unless already a valid candidate / active reference. */
-    if (pps_live != DPLL_PIN_STATE_SELECTABLE && pps_live != DPLL_PIN_STATE_CONNECTED)
+    if (pps_off)
         dpll_pin_set_state(state->dpll_sock, state->pps_dpll_device_id,
                            "REF4P", DPLL_PIN_STATE_SELECTABLE);
-    /* EEC/frequency device: restore (was disconnected by the down handler).
-     * dpll_pin_set_state short-circuits if it is already selectable/connected. */
-    dpll_pin_set_state(state->dpll_sock, state->eec_dpll_device_id,
-                       "REF4P", DPLL_PIN_STATE_SELECTABLE);
+    if (eec_off)
+        dpll_pin_set_state(state->dpll_sock, state->eec_dpll_device_id,
+                           "REF4P", DPLL_PIN_STATE_SELECTABLE);
     refresh_pin_states_and_write(state);
 }
 
@@ -1283,6 +1293,15 @@ static void handle_gnss_source_up(AppState *state)
  * ts2phc_down flag makes it idempotent and keeps REF4P disconnected while
  * ts2phc stays dead — so GNSS cannot be re-selected on pin presence alone until
  * ts2phc recovers. SW_BASED only; no-op if ts2_0 is not configured.
+ *
+ * The edge logic above only knows what THIS process saw. A new process starts
+ * with ts2phc_down false while the pin state persists in the DPLL, so REF4P can
+ * be left DISCONNECTED by an earlier process (for example one that ran for a few
+ * seconds before ts2phc was started, then was restarted). The first alive probe
+ * of each process therefore reconciles REF4P once (ts2phc_synced), also when the
+ * first probe failed once before succeeding. It does not repeat: while dpll-mgr
+ * runs, REF4P is also changed by the hardware on a real signal loss and by an
+ * operator on purpose, and neither must be overwritten.
  */
 void ts2phc_liveness_tick(AppState *state)
 {
@@ -1303,7 +1322,11 @@ void ts2phc_liveness_tick(AppState *state)
             pr_info("ts2phc probe recovered - restoring GNSS source\n");
             state->ts2phc_down = false;
             handle_gnss_source_up(state);
+        } else if (!state->ts2phc_synced) {
+            pr_info("ts2phc alive at first probe - verifying GNSS pin REF4P\n");
+            handle_gnss_source_up(state);
         }
+        state->ts2phc_synced = true;
         return;
     }
 

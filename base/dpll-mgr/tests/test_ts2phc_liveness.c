@@ -8,6 +8,12 @@
  *   - a single failure then success -> counter resets, no down action.
  *   - recovery: fail->down, then a success -> REF4P driven SELECTABLE once,
  *     ts2phc_down cleared.
+ *   - first alive probe of a new process (ts2phc_synced false): REF4P is
+ *     reconciled once to SELECTABLE on each DPLL device that has it off, and a
+ *     device that already has it SELECTABLE/CONNECTED is never written. This
+ *     covers a pin left DISCONNECTED by an earlier process, including the case
+ *     where the first probe fails once before succeeding (below the strike
+ *     threshold, so ts2phc_down is never set). Later probes do not reconcile.
  *   - SW_BASED-only: HW_BASED mode or an unconfigured ts2_0 socket -> no-op.
  *
  * ts2phc_liveness_tick + handle_gnss_source_down/up are in dpll_manager.c; we
@@ -153,7 +159,11 @@ int main(void)
     CHECK(g_probe_calls == 0, "cadence: within interval -> no probe");
 
     /* --- single failure then success: counter resets, no down ----------- */
+    /* REF4P is healthy (SELECTABLE on both devices): the transient is ignored and
+     * the first alive probe's reconcile finds nothing to write. */
     reset_state(&st);
+    st.pin_states[GNSS_REF4P].pps_state = DPLL_PIN_STATE_SELECTABLE;
+    st.pin_states[GNSS_REF4P].eec_state = DPLL_PIN_STATE_SELECTABLE;
     g_probe_alive = 0;
     allow_probe(&st);
     ts2phc_liveness_tick(&st);
@@ -204,12 +214,119 @@ int main(void)
     allow_probe(&st); ts2phc_liveness_tick(&st);   /* strike 1 */
     allow_probe(&st); ts2phc_liveness_tick(&st);   /* strike 2 -> down (2 writes) */
     st.pin_states[GNSS_REF4P].pps_state = DPLL_PIN_STATE_CONNECTED; /* PPS already active */
+    st.pin_states[GNSS_REF4P].eec_state = DPLL_PIN_STATE_DISCONNECTED; /* EEC left off by the down handler */
     g_eec_state = -1;                              /* clear to observe the up-phase EEC write */
     g_probe_alive = 1;
     allow_probe(&st); ts2phc_liveness_tick(&st);
     CHECK(!st.ts2phc_down && g_set_calls == 3 &&   /* 2 (down) + 1 (up: EEC only) */
           g_eec_state == DPLL_PIN_STATE_SELECTABLE,
           "recovery no-demote: PPS already CONNECTED -> PPS not re-written, EEC re-enabled");
+
+    /* --- recovery no-demote (EEC): EEC pin already CONNECTED -> not written - */
+    reset_state(&st);
+    g_probe_alive = 0;
+    allow_probe(&st); ts2phc_liveness_tick(&st);   /* strike 1 */
+    allow_probe(&st); ts2phc_liveness_tick(&st);   /* strike 2 -> down (2 writes) */
+    st.pin_states[GNSS_REF4P].pps_state = DPLL_PIN_STATE_DISCONNECTED;
+    st.pin_states[GNSS_REF4P].eec_state = DPLL_PIN_STATE_CONNECTED; /* EEC already active */
+    g_pps_state = -1; g_eec_state = -1;
+    g_probe_alive = 1;
+    allow_probe(&st); ts2phc_liveness_tick(&st);
+    CHECK(!st.ts2phc_down && g_set_calls == 3 &&   /* 2 (down) + 1 (up: PPS only) */
+          g_pps_state == DPLL_PIN_STATE_SELECTABLE && g_eec_state == -1,
+          "recovery no-demote: EEC already CONNECTED -> EEC not re-written, PPS re-enabled");
+
+    /* --- first alive probe of a new process: REF4P left DISCONNECTED by an
+     *     earlier process (the pin state lives in the DPLL and survives a
+     *     dpll-mgr restart; ts2phc_down starts false) -> reconcile once. ---- */
+    reset_state(&st);
+    st.pin_states[GNSS_REF4P].pps_state = DPLL_PIN_STATE_DISCONNECTED;
+    st.pin_states[GNSS_REF4P].eec_state = DPLL_PIN_STATE_DISCONNECTED;
+    g_probe_alive = 1;
+    allow_probe(&st); ts2phc_liveness_tick(&st);
+    CHECK(!st.ts2phc_down && st.ts2phc_synced && g_set_calls == 2 &&
+          g_pps_state == DPLL_PIN_STATE_SELECTABLE &&
+          g_eec_state == DPLL_PIN_STATE_SELECTABLE,
+          "first alive probe, REF4P DISCONNECTED on both: SELECTABLE written to PPS+EEC");
+
+    /* The pin cache is not refreshed by the stubbed dump, so a second alive
+     * probe would write again if the one-shot were level-triggered. */
+    allow_probe(&st); ts2phc_liveness_tick(&st);
+    allow_probe(&st); ts2phc_liveness_tick(&st);
+    CHECK(g_set_calls == 2 && st.ts2phc_synced,
+          "later alive probes: no further REF4P writes (one-shot per process)");
+
+    /* --- first alive probe, REF4P healthy -> no write ------------------- */
+    reset_state(&st);
+    st.pin_states[GNSS_REF4P].pps_state = DPLL_PIN_STATE_SELECTABLE;
+    st.pin_states[GNSS_REF4P].eec_state = DPLL_PIN_STATE_SELECTABLE;
+    allow_probe(&st); ts2phc_liveness_tick(&st);
+    CHECK(g_set_calls == 0 && st.ts2phc_synced && !st.ts2phc_down,
+          "first alive probe, REF4P SELECTABLE on both: no write");
+
+    reset_state(&st);
+    st.pin_states[GNSS_REF4P].pps_state = DPLL_PIN_STATE_CONNECTED;
+    st.pin_states[GNSS_REF4P].eec_state = DPLL_PIN_STATE_CONNECTED;
+    allow_probe(&st); ts2phc_liveness_tick(&st);
+    CHECK(g_set_calls == 0 && st.ts2phc_synced,
+          "first alive probe, REF4P CONNECTED on both: no write (no demote)");
+
+    /* PTP-primary layout: EEC CONNECTED (rides GNSS for frequency), PPS only
+     * SELECTABLE (the backhaul is the selected phase source). */
+    reset_state(&st);
+    st.pin_states[GNSS_REF4P].pps_state = DPLL_PIN_STATE_SELECTABLE;
+    st.pin_states[GNSS_REF4P].eec_state = DPLL_PIN_STATE_CONNECTED;
+    allow_probe(&st); ts2phc_liveness_tick(&st);
+    CHECK(g_set_calls == 0 && st.ts2phc_synced,
+          "first alive probe, EEC CONNECTED + PPS SELECTABLE: no write");
+
+    /* One engine off, the other fine: only the off engine is written. */
+    reset_state(&st);
+    st.pin_states[GNSS_REF4P].pps_state = DPLL_PIN_STATE_CONNECTED;
+    st.pin_states[GNSS_REF4P].eec_state = DPLL_PIN_STATE_DISCONNECTED;
+    allow_probe(&st); ts2phc_liveness_tick(&st);
+    CHECK(g_set_calls == 1 && g_eec_state == DPLL_PIN_STATE_SELECTABLE && g_pps_state == -1,
+          "first alive probe, only EEC DISCONNECTED: only EEC written");
+
+    /* --- first probe fails once, then succeeds (ts2phc up a moment after
+     *     dpll-mgr): below the strike threshold ts2phc_down is never set, so
+     *     the edge path never runs; the first alive probe must still reconcile. */
+    reset_state(&st);
+    st.pin_states[GNSS_REF4P].pps_state = DPLL_PIN_STATE_DISCONNECTED;
+    st.pin_states[GNSS_REF4P].eec_state = DPLL_PIN_STATE_DISCONNECTED;
+    g_probe_alive = 0;
+    allow_probe(&st); ts2phc_liveness_tick(&st);   /* strike 1: no down, no write */
+    CHECK(!st.ts2phc_down && !st.ts2phc_synced && g_set_calls == 0,
+          "first probe fails once: not down, not synced, no write");
+    g_probe_alive = 1;
+    allow_probe(&st); ts2phc_liveness_tick(&st);
+    CHECK(!st.ts2phc_down && st.ts2phc_synced && g_set_calls == 2 &&
+          g_pps_state == DPLL_PIN_STATE_SELECTABLE &&
+          g_eec_state == DPLL_PIN_STATE_SELECTABLE,
+          "first probe fails once, then alive: REF4P reconciled on both devices");
+
+    /* --- edge path first (down, then up): the up edge already reconciled, so
+     *     the one-shot must not run a second time. ------------------------- */
+    reset_state(&st);
+    g_probe_alive = 0;
+    allow_probe(&st); ts2phc_liveness_tick(&st);   /* strike 1 */
+    allow_probe(&st); ts2phc_liveness_tick(&st);   /* strike 2 -> down (2 writes) */
+    g_probe_alive = 1;
+    allow_probe(&st); ts2phc_liveness_tick(&st);   /* up edge: 2 writes */
+    CHECK(!st.ts2phc_down && st.ts2phc_synced && g_set_calls == 4,
+          "down then up: edge path writes, synced set");
+    allow_probe(&st); ts2phc_liveness_tick(&st);
+    CHECK(g_set_calls == 4,
+          "after the up edge: no one-shot reconcile");
+
+    /* --- ts2phc dead from the start: edge path only, the one-shot never runs */
+    reset_state(&st);
+    g_probe_alive = 0;
+    allow_probe(&st); ts2phc_liveness_tick(&st);
+    allow_probe(&st); ts2phc_liveness_tick(&st);   /* down: 2 writes (DISCONNECTED) */
+    CHECK(st.ts2phc_down && !st.ts2phc_synced && g_set_calls == 2 &&
+          g_pps_state == DPLL_PIN_STATE_DISCONNECTED,
+          "ts2phc dead at start: down handler only, not synced");
 
     /* --- SW_BASED-only: HW_BASED mode -> no-op -------------------------- */
     reset_state(&st);
