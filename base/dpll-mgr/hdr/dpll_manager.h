@@ -266,6 +266,7 @@ typedef struct {
      * disconnect REF4P so the DPLL stops trusting the undisciplined GNSS 1PPS
      * and fails over / drops to holdover. */
     bool ts2phc_down;                   /* Sticky: true while ts2phc is judged dead */
+    bool ts2phc_synced;                 /* True once this process has seen ts2phc alive and reconciled REF4P (one-shot) */
     int  ts2phc_probe_fail_count;       /* Consecutive ts2phc probe failures */
     struct timespec last_ts2phc_probe;  /* Monotonic time of last ts2phc probe */
     
