@@ -6,3 +6,4 @@ fix_keyring_lockfile_location.patch
 use_temporary_file.patch
 chmod_keyringlock.patch
 remove-reader-lock.patch
+preserve_keyring_group.patch

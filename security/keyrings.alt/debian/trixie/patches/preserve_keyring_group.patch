@@ -1,0 +1,61 @@
+From 2c801c94de1bf5c73908d2d389918cb30fe2a6ff Mon Sep 17 00:00:00 2001
+From: Matheus Guilhermino <matheus.guilhermino@windriver.com>
+Date: Tue, 1 Dec 2026 10:41:26 -0300
+Subject: [PATCH] Keep keyring file group sys_protected on update
+
+The keyring file is updated by writing a temporary file created with
+mkstemp() and moving it over the keyring file. The temporary file gets
+the default group of the writing process (root), so crypted_pass.cfg
+lost its sys_protected group on every set_password() and
+delete_password() call. On a subcloud, the daily dcorch admin sync
+triggers Keystone to call set_password(), so users in sys_protected
+could no longer read the keyring password and sourcing
+/etc/platform/openrc failed.
+
+Set the group of the temporary file to sys_protected, which also repairs
+files already left with group root by the previous behavior. If the
+group does not exist, keep the group of the existing keyring file.
+Owner and mode are copied from the existing file as before.
+
+Signed-off-by: Matheus Guilhermino <matheus.guilhermino@windriver.com>
+---
+ keyrings/alt/file_base.py | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/keyrings/alt/file_base.py b/keyrings/alt/file_base.py
+index 4cb86b2..354498a 100644
+--- a/keyrings/alt/file_base.py
++++ b/keyrings/alt/file_base.py
+@@ -175,7 +175,14 @@ class Keyring(FileBacked, KeyringBackend):
+             (fd, fname) = mkstemp(dir=keyringdir)
+             with os.fdopen(fd, "w") as config_file:
+                  config.write(config_file)
+-            os.chmod(fname, os.stat(self.file_path).st_mode)
++            st = os.stat(self.file_path)
++            os.chmod(fname, st.st_mode)
++            import grp
++            try:
++                gid = grp.getgrnam('sys_protected').gr_gid
++            except KeyError:
++                gid = st.st_gid
++            os.chown(fname, st.st_uid, gid)
+             shutil.move(fname, self.file_path)
+ 
+     def _ensure_file_path(self):
+@@ -234,5 +241,12 @@ class Keyring(FileBacked, KeyringBackend):
+             (fd, fname) = mkstemp(dir=keyringdir)
+             with os.fdopen(fd, "w") as config_file:
+                 config.write(config_file)
+-            os.chmod(fname, os.stat(self.file_path).st_mode)
++            st = os.stat(self.file_path)
++            os.chmod(fname, st.st_mode)
++            import grp
++            try:
++                gid = grp.getgrnam('sys_protected').gr_gid
++            except KeyError:
++                gid = st.st_gid
++            os.chown(fname, st.st_uid, gid)
+             shutil.move(fname, self.file_path)
+-- 
+2.43.0
+
