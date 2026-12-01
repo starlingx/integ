@@ -1,3 +1,9 @@
+crane (0.22.1) unstable; urgency=medium
+
+  * Upgrade crane from 0.21.5 to 0.22.1
+
+ -- Dharniss G R <dharniss.gr@windriver.com>  Wed, 25 Nov 2026 05:31:00 +0000
+
 crane (0.21.5) unstable; urgency=medium
 
   * Upgrade crane from 0.20.7 to 0.21.5
