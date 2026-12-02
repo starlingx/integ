@@ -8,6 +8,7 @@ synce4l (1.1.2) unstable; urgency=medium
   * Fix possible resource leak and thread stack size
   * Rebase 0001 patch for 1.1.2 context
   * Add holdover_tx_timeout to bound the holdover QL (0006)
+  * Recompute the QL when the EEC state changes (0007)
 
  -- Cole Walker <cole.walker@windriver.com>  Wed, 22 Jul 2026 10:15:00 +0000
 

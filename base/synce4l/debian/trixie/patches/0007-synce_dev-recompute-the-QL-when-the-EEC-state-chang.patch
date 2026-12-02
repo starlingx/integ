@@ -1,0 +1,57 @@
+From 90a3d06d6f948e6e974b3780416bf5f0dbe8b59b Mon Sep 17 00:00:00 2001
+From: Cole Walker <cole.walker@windriver.com>
+Date: Wed, 2 Dec 2026 17:09:07 -0500
+Subject: [PATCH] synce_dev: recompute the QL when the EEC state changes
+
+In DPLL netlink mode dev_step_dpll() recomputes the QL only when the
+selected clock source changes. A change of EEC state on its own does
+not update the QL, so the QL computed for the previous state stays on
+the wire. Two cases were seen:
+
+- The pin of the new source is reported connected before the DPLL
+  reports the lock. The QL is computed with d_state still EEC_HOLDOVER,
+  so DNU is sent, and later polls return early because the active
+  source is already the best source. DNU stays on the wire after the
+  EEC has locked.
+- The DPLL leaves holdover by locking to, or losing, an input that is
+  not a configured source. The best source stays NULL, so the holdover
+  QL stays on the wire while synce_dev_get_ql() reports DNU.
+
+Call act_on_d_state() after dev_step_dpll(), as the line-input path
+already does through dev_step_line_input(). It recomputes the QL once
+per EEC state change. The existing update_ql_*() decision table then
+applies to the current state: the QL of the selected source when locked
+to it, the holdover QL in a valid holdover, and DNU when locked to an
+input that is not a configured source.
+
+Assisted by: Kiro (Auto)
+Change-Id: I543d271d671ce1f5e49ab88d3e43c7f936c77a07
+Signed-off-by: Cole Walker <cole.walker@windriver.com>
+---
+ synce_dev.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/synce_dev.c b/synce_dev.c
+index 1b99e06..b261fe9 100644
+--- a/synce_dev.c
++++ b/synce_dev.c
+@@ -1212,6 +1212,16 @@ int synce_dev_step(struct synce_dev *dev)
+ 		ret = dev_step_line_input(dev);
+ 	} else {
+ 		ret = dev_step_dpll(dev);
++		/*
++		 * dev_step_dpll() recomputes the QL only when the selected
++		 * clock source changes. Also recompute it when the EEC state
++		 * changes on its own: the state can be reported after the
++		 * source change, or the DPLL can lock to or lose an input that
++		 * is not a configured source. Without this the QL computed for
++		 * the previous state stays on the wire.
++		 */
++		if (!ret)
++			ret = act_on_d_state(dev);
+ 	}
+ 
+ 	return ret;
+-- 
+2.43.0
+

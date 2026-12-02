@@ -4,3 +4,4 @@
 0004-synce4l.8-refresh-man-page.patch
 0005-synce_manager-add-optional-read-only-management-sock.patch
 0006-synce_dev-add-holdover_tx_timeout-to-bound-the-holdo.patch
+0007-synce_dev-recompute-the-QL-when-the-EEC-state-chang.patch
