@@ -1,3 +1,10 @@
+kubectl-cert-manager (2.6.2-1) unstable; urgency=medium
+
+  * Update kubectl-cert-manager plugin from cmctl v2.4.1 to cmctl v2.6.2
+    to support K8S 1.34 - 1.37.
+
+ -- Dharniss G R <Dharniss.GR@windriver.com>  Wed, 18 Nov 2026 10:13:11 +0000
+
 kubectl-cert-manager (2.4.1-1) unstable; urgency=medium
 
   * Update kubectl-cert-manager plugin from v1.7.1 to cmctl v2.4.1
