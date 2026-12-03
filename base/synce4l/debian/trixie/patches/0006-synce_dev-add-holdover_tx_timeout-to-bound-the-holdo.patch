@@ -1,0 +1,228 @@
+From 5ef9f770b8556532fe7e7725ec937069cbf41ae3 Mon Sep 17 00:00:00 2001
+From: Cole Walker <cole.walker@windriver.com>
+Date: Wed, 2 Dec 2026 09:38:27 -0500
+Subject: [PATCH] synce_dev: add holdover_tx_timeout to bound the holdover QL
+
+With holdover_tx enabled on a dpll_mon device, synce4l advertises
+holdover_tx_ql on the wire and reports it over the management socket
+for as long as the DPLL stays in EEC_HOLDOVER. There is no time limit.
+The DPLL can remain in holdover well past the point where a monitoring
+application has declared the source lost, so a client reading GET_QL
+keeps seeing the holdover QL after it has switched to freerun.
+
+Add the device option holdover_tx_timeout (seconds, 0 - 86400, default
+0). The default 0 keeps the existing behaviour: the holdover QL is
+advertised for the whole holdover.
+
+When non-zero and holdover_tx is enabled, dev_step_dpll() starts a
+monotonic timer on each poll in which the DPLL is in EEC_HOLDOVER. When
+holdover_tx_timeout seconds have elapsed it latches holdover_tx_expired
+and calls dev_update_ql() once. While the latch is set,
+update_ql_line_input() advertises DNU instead of holdover_tx_ql, and
+synce_dev_get_ql()/synce_dev_get_ext_ql() report DNU, so the socket
+keeps matching the wire. Leaving EEC_HOLDOVER clears the timer and the
+latch.
+
+The three users share one predicate, holdover_tx_active(), so the wire
+and the socket cannot diverge.
+
+Document the option in the man page.
+
+Assisted by: Kiro (Auto)
+Change-Id: Id34853798dd6538e1c7a57b0eba0a61e3959cf63
+Signed-off-by: Cole Walker <cole.walker@windriver.com>
+---
+ config.c            |  1 +
+ synce4l.8           | 10 +++++++
+ synce_dev.c         | 71 +++++++++++++++++++++++++++++++++++++++++----
+ synce_dev_private.h |  5 ++++
+ 4 files changed, 82 insertions(+), 5 deletions(-)
+
+diff --git a/config.c b/config.c
+index 8b06d1a..05ef29d 100644
+--- a/config.c
++++ b/config.c
+@@ -201,6 +201,7 @@ struct config_item config_tab_synce[] = {
+ 	DEV_ITEM_INT("holdover_tx", 0, 0, 1),
+ 	DEV_ITEM_INT("holdover_tx_ql", 0, 0, 15),
+ 	DEV_ITEM_INT("holdover_tx_ext_ql", 0xff, 0, 255),
++	DEV_ITEM_INT("holdover_tx_timeout", 0, 0, 86400),
+ 	PORT_ITEM_STR("allowed_qls", NULL),
+ 	PORT_ITEM_STR("allowed_ext_qls", NULL),
+ 	PORT_ITEM_STR("recover_clock_enable_cmd", NULL),
+diff --git a/synce4l.8 b/synce4l.8
+index c70b6ab..2e253f8 100644
+--- a/synce4l.8
++++ b/synce4l.8
+@@ -247,6 +247,16 @@ enabled. Applied only when extended_tlv is set.
+ .RS
+ Defaults to 0xff, valid values are 0 - 255.
+ .RE
++.IP holdover_tx_timeout
++DPLL netlink mode only. Maximum time in seconds that the holdover QL is
++advertised while the DPLL is in EEC HOLDOVER. When it expires, DNU is
++advertised on all ports and reported by the management socket (GET_QL,
++GET_EXT_QL) until the DPLL leaves holdover. Only used when holdover_tx is
++set. 0 disables the timeout, so the holdover QL is advertised for the whole
++holdover.
++.RS
++Defaults to 0, valid values are 0 - 86400.
++.RE
+ .IP eec_get_state_cmd
+ Command (legacy) mode only. Shell command executed by synce4l to acquire the
+ current state of the SyncE EEC on the device. The command shall output the
+diff --git a/synce_dev.c b/synce_dev.c
+index eeff67c..1b99e06 100644
+--- a/synce_dev.c
++++ b/synce_dev.c
+@@ -8,6 +8,7 @@
+ #include <sys/queue.h>
+ #include <net/if.h>
+ #include <errno.h>
++#include <time.h>
+ #include "interface.h"
+ #include "address.h"
+ #include "print.h"
+@@ -280,6 +281,21 @@ static int port_set_ql_line_input(struct synce_dev *dev,
+ 	return ret;
+ }
+ 
++/*
++ * True while a holdover QL (instead of DNU) should be advertised and
++ * reported: valid EEC holdover on a dpll_mon device with holdover_tx
++ * enabled and, if holdover_tx_timeout is set, not yet expired.
++ * Holdover clears ext_src_is_best (see dev_step_dpll()), so the wire QL
++ * is driven by the line-input path in this state; the !ext_src_is_best
++ * guard makes that invariant explicit so status can never diverge from
++ * the wire.
++ */
++static int holdover_tx_active(struct synce_dev *dev)
++{
++	return dev->holdover_tx && dev->dpll_mon && !dev->ext_src_is_best &&
++	       dev->d_state == EEC_HOLDOVER && !dev->holdover_tx_expired;
++}
++
+ static int update_ql_line_input(struct synce_dev *dev)
+ {
+ 	struct synce_port *p, *best_p;
+@@ -308,7 +324,7 @@ static int update_ql_line_input(struct synce_dev *dev)
+ 			 * branches and still transmits DNU. Legacy command mode
+ 			 * (no dpll_mon) has no such guarantee and keeps DNU.
+ 			 */
+-			if (dev->holdover_tx && dev->dpll_mon)
++			if (holdover_tx_active(dev))
+ 				ret = port_set_holdover(p, dev->extended_tlv,
+ 							dev->holdover_tx_ql,
+ 							dev->holdover_tx_ext_ql);
+@@ -755,11 +771,54 @@ static struct synce_port *find_best_source_port(struct synce_dev *dev,
+ 	return best_port;
+ }
+ 
++/*
++ * Bound the holdover QL. Called on every poll of a dpll_mon device. While
++ * the DPLL is in EEC_HOLDOVER, count the time since entry; once
++ * holdover_tx_timeout seconds have elapsed, latch holdover_tx_expired and
++ * re-evaluate the QL once so DNU is advertised (and reported over the
++ * management socket) instead of the holdover QL. Leaving EEC_HOLDOVER
++ * (relock or loss of holdover) clears the timer and the latch.
++ */
++static void dev_holdover_tx_timer(struct synce_dev *dev)
++{
++	struct timespec now;
++
++	if (!dev->holdover_tx || !dev->holdover_tx_timeout)
++		return;
++
++	if (dev->d_state != EEC_HOLDOVER) {
++		dev->holdover_tx_started = 0;
++		dev->holdover_tx_expired = 0;
++		return;
++	}
++
++	if (clock_gettime(CLOCK_MONOTONIC, &now)) {
++		pr_err("clock_gettime failed on %s", dev->name);
++		return;
++	}
++
++	if (!dev->holdover_tx_started) {
++		dev->holdover_tx_started = 1;
++		dev->holdover_tx_start = now.tv_sec;
++		return;
++	}
++
++	if (!dev->holdover_tx_expired &&
++	    now.tv_sec - dev->holdover_tx_start >= dev->holdover_tx_timeout) {
++		dev->holdover_tx_expired = 1;
++		pr_info("holdover_tx_timeout %ds expired on %s, advertising DNU",
++			dev->holdover_tx_timeout, dev->name);
++		dev_update_ql(dev);
++	}
++}
++
+ static int dev_step_dpll(struct synce_dev *dev)
+ {
+ 	struct synce_clock_source *c, *active = NULL;
+ 	int ret = 0;
+ 
++	dev_holdover_tx_timer(dev);
++
+ 	if (dev->rebuild_prio || rx_ql_changed(dev) ||
+ 	    (dev->best_source && dev->best_source->type == PORT &&
+ 	     (synce_port_is_rx_dnu(dev->best_source->port) ||
+@@ -879,8 +938,7 @@ void synce_dev_get_ql(struct synce_dev *dev, uint8_t *ql)
+ 	 * by the line-input path in this state; the !ext_src_is_best guard makes
+ 	 * that invariant explicit so status can never diverge from the wire.
+ 	 */
+-	if (dev->holdover_tx && dev->dpll_mon && !dev->ext_src_is_best &&
+-	    dev->d_state == EEC_HOLDOVER) {
++	if (holdover_tx_active(dev)) {
+ 		*ql = dev->holdover_tx_ql;
+ 		return;
+ 	}
+@@ -922,8 +980,7 @@ void synce_dev_get_ext_ql(struct synce_dev *dev, uint8_t *ext_ql)
+ 	 * by the line-input path in this state; the !ext_src_is_best guard makes
+ 	 * that invariant explicit so status can never diverge from the wire.
+ 	 */
+-	if (dev->holdover_tx && dev->dpll_mon && !dev->ext_src_is_best &&
+-	    dev->d_state == EEC_HOLDOVER) {
++	if (holdover_tx_active(dev)) {
+ 		*ext_ql = dev->holdover_tx_ext_ql;
+ 		return;
+ 	}
+@@ -1034,6 +1091,10 @@ int synce_dev_init(struct synce_dev *dev, struct config *cfg)
+ 	dev->holdover_tx_ql = config_get_int(cfg, dev->name, "holdover_tx_ql");
+ 	dev->holdover_tx_ext_ql = config_get_int(cfg, dev->name,
+ 						 "holdover_tx_ext_ql");
++	dev->holdover_tx_timeout = config_get_int(cfg, dev->name,
++						  "holdover_tx_timeout");
++	dev->holdover_tx_started = 0;
++	dev->holdover_tx_expired = 0;
+ 	/*
+ 	 * holdover_tx is the enable flag for advertising a holdover QL;
+ 	 * holdover_tx_ql / holdover_tx_ext_ql carry the SSM / eSSM to send.
+diff --git a/synce_dev_private.h b/synce_dev_private.h
+index f4c3d5c..be620b1 100644
+--- a/synce_dev_private.h
++++ b/synce_dev_private.h
+@@ -7,6 +7,7 @@
+ 
+ #ifndef HAVE_SYNCE_DEV_PRIVATE_H
+ #define HAVE_SYNCE_DEV_PRIVATE_H
++#include <time.h>
+ #include "dpll_mon.h"
+ 
+ struct interface {
+@@ -45,6 +46,10 @@ struct synce_dev {
+ 	int holdover_tx;
+ 	int holdover_tx_ql;
+ 	int holdover_tx_ext_ql;
++	int holdover_tx_timeout;
++	int holdover_tx_started;
++	int holdover_tx_expired;
++	time_t holdover_tx_start;
+ 	int rebuild_prio;
+ 	struct config *cfg;
+ };
+-- 
+2.43.0
+
