@@ -216,25 +216,33 @@ function _node_shutdown_pods {
     # message text so it is tolerant of reason/version differences); other
     # Failed pods (e.g. Evicted, OOMKilled, crashes) are left alone. Query is
     # cluster-wide, not per-host, so pods on every node are cleaned up.
+    # Static pods (owner kind Node) of other nodes are skipped: only that
+    # node's kubelet recreates them.
 
-    # Print "<ns>/<name> <reason> <message...>" for Failed pods on all nodes.
-    # reason/message that are absent render as '<none>'.
-    local cols='custom-columns=NS:.metadata.namespace,NAME:.metadata.name,REASON:.status.reason,MSG:.status.message'
+    # Print "<ns> <name> <owner kind> <node> <reason> <message...>" for Failed
+    # pods on all nodes. Absent values render as '<none>'.
+    local cols='custom-columns=NS:.metadata.namespace,NAME:.metadata.name,OWNER:.metadata.ownerReferences[0].kind,NODE:.spec.nodeName,REASON:.status.reason,MSG:.status.message'
     # Match on the reason/message text kubelet emits for graceful node
     # shutdown, using its exact casing: reason 'NodeShutdown' or message
     # "...node is shutting down." / "...imminent node shutdown.".
     local match='shutting down|imminent node shutdown|NodeShutdown'
 
+    local found
+    found=$(kubectl get pods --all-namespaces --field-selector status.phase=Failed -o "${cols}" --no-headers 2>/dev/null \
+              | grep -E "${match}")
+    # NF skips the empty line the here-string gives when nothing matched.
+    PODS=$(awk -v host="${HOST}" 'NF && !($3 == "Node" && $4 != host) {print $1"/"$2}' <<< "${found}")
+    KEPT=$(awk -v host="${HOST}" 'NF && $3 == "Node" && $4 != host {print $1"/"$2}' <<< "${found}")
+
     if [ "$1" == 'recover' ]; then
-        PODS=$(kubectl get pods --all-namespaces --field-selector status.phase=Failed -o "${cols}" --no-headers 2>/dev/null \
-                 | grep -E "${match}" | awk '{print $1"/"$2}')
         for pod in $PODS ; do
             LOG "Node-shutdown terminal pods: Recovering: ${pod//// }"
             kubectl delete pods -n ${pod//// } --wait=false
         done
+        for pod in ${KEPT} ; do
+            LOG "Node-shutdown terminal pods: Keeping static pod: ${pod}"
+        done
     elif [ "$1" == 'verify' ]; then
-        PODS=$(kubectl get pods --all-namespaces --field-selector status.phase=Failed -o "${cols}" --no-headers 2>/dev/null \
-                 | grep -E "${match}" | awk '{print $1"/"$2}')
         if [ -z "${PODS}" ]; then
             LOG "Node-shutdown terminal pods: None present."
         else
