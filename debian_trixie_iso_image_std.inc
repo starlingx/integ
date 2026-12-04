@@ -198,9 +198,8 @@ grub-pc
 grub2-common
 #grub2
 
-#haproxy-config
+#haproxy
 haproxy
-haproxy-config
 
 #helm
 helm
