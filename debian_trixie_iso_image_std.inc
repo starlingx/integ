@@ -5,13 +5,6 @@ ansible-compat-2.10.7
 #base-passwd
 base-passwd
 
-#bash
-bash-builtins
-bash-dbgsym
-bash-doc
-bash-static
-bash
-
 #ceph
 ceph-base
 ceph-common
