@@ -309,9 +309,9 @@ ovs-access-monitor
 
 #parted
 #libparted-dev  # not used
-libparted-fs-resize0
+libparted-fs-resize0t64
 libparted-i18n
-libparted2
+libparted2t64
 parted-doc
 parted
 
