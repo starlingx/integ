@@ -41,7 +41,13 @@ static const char* const TPM_TCTI = "tabrmd:";
 static const char* const TPM_OWNER_AUTH_FILE =
     "/etc/platform/.tpm_owner_auth";
 
-// Read the shared platform owner auth. Never generates or changes it.
+// Read the shared platform owner auth from TPM_OWNER_AUTH_FILE. Never
+// generates or changes it. Returns false when the file is absent,
+// unreadable, empty, not a regular file or implausibly large; the caller
+// decides what that means (fall back to HWID, or raise the owner-auth fault).
 bool readPlatformOwnerAuth(std::string &auth);
+
+// Same as readPlatformOwnerAuth() for an arbitrary path (used by tests).
+bool readOwnerAuthFromFile(const std::string &path, std::string &auth);
 
 #endif  // TPM_CONSTANTS_H

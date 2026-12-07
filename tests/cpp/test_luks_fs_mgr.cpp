@@ -104,6 +104,8 @@ extern "C" const char *mock_get_last_system_cmd();
 extern "C" const char *mock_get_last_syslog_msg();
 extern "C" int mock_get_last_syslog_priority();
 extern "C" int mock_get_syslog_count();
+extern "C" const char *mock_get_last_popen_input();
+extern "C" size_t mock_get_last_popen_input_len();
 
 #define ASSERT_STR_CONTAINS(haystack, needle) \
     ASSERT_TRUE(strstr((haystack), (needle)) != NULL)
@@ -126,6 +128,7 @@ static void reset_mocks() {
     unsetenv("MOCK_SYSTEM_SEQ");
     unsetenv("MOCK_ACCESS_SEQ");
     unsetenv("MOCK_POPEN_SEQ");
+    unsetenv("MOCK_POPEN_W_NULL");
     mock_reset_counts();
 }
 
@@ -2134,10 +2137,11 @@ void test_initialVolCreate_existing_vault_mount_fail() {
 /* ================================================================
  * Passphrase migration / metadata/keyslot mismatch tests
  * ================================================================
- * openLUKSVolumeWithStatus() returns WEXITSTATUS(system()), so a mock
- * system() value of 0 -> rc 0 (open ok), 512 -> rc 2 (bad passphrase),
- * 256 -> rc 1 (other error). parseJSONConfig reads the file via fopen
- * (not system()), so it does not consume MOCK_SYSTEM_SEQ.
+ * openLUKSVolumeWithStatus() returns the cryptsetup exit code. The command
+ * runs through popen("w") in cryptsetupWithPassphrase(), which the mock
+ * models like system(): a mock status of 0 -> rc 0 (open ok), 512 -> rc 2
+ * (bad passphrase), 256 -> rc 1 (other error). parseJSONConfig reads the
+ * file via fopen (not system()), so it does not consume MOCK_SYSTEM_SEQ.
  */
 extern bool handleLegacyPassphraseMigration(const std::string &passphrase,
                                             PassphraseGenerator *generator,
@@ -2286,6 +2290,143 @@ void test_monitorLUKSVolume_empty_volume_name() {
 /* ================================================================
  * Main test runner
  * ================================================================ */
+
+/* ================================================================
+ * Passphrase delivery: every cryptsetup call pipes the passphrase to stdin
+ * (cryptsetupWithPassphrase) and never puts it on a command line.
+ * ================================================================ */
+extern bool addPassphraseKeyslot(const std::string &vaultFile,
+                                 const std::string &oldPass,
+                                 const std::string &newPass);
+extern void removeLegacyKeyslot(const std::string &vaultFile,
+                                PassphraseGenerator *generator);
+extern int openLUKSVolumeWithStatus(const std::string &modifiedVaultFile,
+                                    const char *volName,
+                                    const std::string &passphrase);
+extern const char *defaultDirectoryPath;
+
+class LegacyOnlyGenerator : public PassphraseGenerator {
+ public:
+    bool generatePassphrase(std::string &p) override {
+        p = "unused-new";
+        return true;
+    }
+    bool generateLegacyPassphrase(std::string &p) override {
+        p = "legacy-secret-value";
+        return true;
+    }
+};
+
+void test_setupLUKSEncryption_passphrase_via_stdin() {
+    reset_mocks();
+    ASSERT_TRUE(setupLUKSEncryption("/vault.img", "format-secret"));
+    ASSERT_STR_CONTAINS(mock_get_last_system_cmd(),
+                        "cryptsetup luksFormat /vault.img --key-file=-");
+    ASSERT_TRUE(strstr(mock_get_last_system_cmd(), "format-secret") == NULL);
+    ASSERT_EQ(std::string(mock_get_last_popen_input()),
+              std::string("format-secret"));
+}
+
+void test_openLUKSVolume_passphrase_via_stdin() {
+    reset_mocks();
+    ASSERT_TRUE(openLUKSVolume("/vault.img", "luks_vol", "open-secret"));
+    ASSERT_STR_CONTAINS(mock_get_last_system_cmd(),
+                        "cryptsetup luksOpen /vault.img luks_vol --key-file=-");
+    ASSERT_TRUE(strstr(mock_get_last_system_cmd(), "open-secret") == NULL);
+    ASSERT_EQ(std::string(mock_get_last_popen_input()),
+              std::string("open-secret"));
+}
+
+void test_openLUKSVolumeWithStatus_returns_exit_code() {
+    reset_mocks();
+    set_env("MOCK_SYSTEM_SEQ", "512,256,0,9");
+    ASSERT_EQ(openLUKSVolumeWithStatus("/vault.img", "v", "p"), 2);
+    ASSERT_EQ(openLUKSVolumeWithStatus("/vault.img", "v", "p"), 1);
+    ASSERT_EQ(openLUKSVolumeWithStatus("/vault.img", "v", "p"), 0);
+    ASSERT_EQ(openLUKSVolumeWithStatus("/vault.img", "v", "p"), -1);
+    unsetenv("MOCK_SYSTEM_SEQ");
+}
+
+void test_openLUKSVolumeWithStatus_popen_fail() {
+    reset_mocks();
+    set_env("MOCK_POPEN_W_NULL", "1");
+    ASSERT_EQ(openLUKSVolumeWithStatus("/vault.img", "v", "p"), -1);
+    unsetenv("MOCK_POPEN_W_NULL");
+}
+
+void test_resizeLUKSVolume_passphrase_via_stdin() {
+    reset_mocks();
+    ASSERT_TRUE(resizeLUKSVolume("luks_vol", "resize-secret"));
+    ASSERT_STR_CONTAINS(mock_get_last_system_cmd(),
+                        "cryptsetup resize luks_vol --key-file=-");
+    ASSERT_TRUE(strstr(mock_get_last_system_cmd(), "resize-secret") == NULL);
+    ASSERT_EQ(std::string(mock_get_last_popen_input()),
+              std::string("resize-secret"));
+}
+
+void test_addPassphraseKeyslot_old_passphrase_via_stdin() {
+    reset_mocks();
+    const char *savedDir = defaultDirectoryPath;
+    defaultDirectoryPath = "/tmp";
+    ASSERT_TRUE(addPassphraseKeyslot("/vault.img", "old-secret", "new-secret"));
+    defaultDirectoryPath = savedDir;
+    ASSERT_STR_CONTAINS(mock_get_last_system_cmd(),
+                        "cryptsetup luksAddKey /vault.img /tmp/.new_keyslot.");
+    ASSERT_STR_CONTAINS(mock_get_last_system_cmd(), "--key-file=-");
+    ASSERT_TRUE(strstr(mock_get_last_system_cmd(), "old-secret") == NULL);
+    ASSERT_TRUE(strstr(mock_get_last_system_cmd(), "new-secret") == NULL);
+    ASSERT_EQ(std::string(mock_get_last_popen_input()),
+              std::string("old-secret"));
+}
+
+void test_addPassphraseKeyslot_failure_reported() {
+    reset_mocks();
+    const char *savedDir = defaultDirectoryPath;
+    defaultDirectoryPath = "/tmp";
+    set_env("MOCK_SYSTEM_SEQ", "512");
+    ASSERT_FALSE(addPassphraseKeyslot("/vault.img", "old", "new"));
+    unsetenv("MOCK_SYSTEM_SEQ");
+    defaultDirectoryPath = savedDir;
+}
+
+void test_removeLegacyKeyslot_passphrase_via_stdin() {
+    reset_mocks();
+    LegacyOnlyGenerator gen;
+    removeLegacyKeyslot("/vault.img", &gen);
+    ASSERT_STR_CONTAINS(mock_get_last_system_cmd(),
+                        "cryptsetup luksRemoveKey /vault.img --key-file=-");
+    ASSERT_TRUE(strstr(mock_get_last_system_cmd(), "legacy-secret-value") ==
+                NULL);
+    ASSERT_EQ(std::string(mock_get_last_popen_input()),
+              std::string("legacy-secret-value"));
+}
+
+void test_removeLegacyKeyslot_exit_codes() {
+    LegacyOnlyGenerator gen;
+    reset_mocks();
+    set_env("MOCK_SYSTEM_SEQ", "256");           /* exit 1: keyslot retained */
+    removeLegacyKeyslot("/vault.img", &gen);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "Legacy keyslot retained");
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_WARNING);
+
+    reset_mocks();
+    set_env("MOCK_SYSTEM_SEQ", "9");             /* signal: abnormal end */
+    removeLegacyKeyslot("/vault.img", &gen);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "terminated abnormally");
+    unsetenv("MOCK_SYSTEM_SEQ");
+}
+
+void test_no_echo_pipe_left_in_cryptsetup_commands() {
+    /* The old pattern was: echo -n "<passphrase>" | cryptsetup ... */
+    reset_mocks();
+    setupLUKSEncryption("/v.img", "p1");
+    ASSERT_TRUE(strstr(mock_get_last_system_cmd(), "echo") == NULL);
+    openLUKSVolume("/v.img", "n", "p2");
+    ASSERT_TRUE(strstr(mock_get_last_system_cmd(), "echo") == NULL);
+    resizeLUKSVolume("n", "p3");
+    ASSERT_TRUE(strstr(mock_get_last_system_cmd(), "echo") == NULL);
+}
+
 int main() {
     std::cout << "=== luks-fs-mgr.cpp Unit Tests ===" << std::endl;
 
@@ -2342,6 +2483,18 @@ int main() {
     std::cout << "\n[openLUKSVolume]" << std::endl;
     RUN_TEST(test_openLUKSVolume_success);
     RUN_TEST(test_openLUKSVolume_fail);
+
+    std::cout << "\n[passphrase delivery via stdin]" << std::endl;
+    RUN_TEST(test_setupLUKSEncryption_passphrase_via_stdin);
+    RUN_TEST(test_openLUKSVolume_passphrase_via_stdin);
+    RUN_TEST(test_openLUKSVolumeWithStatus_returns_exit_code);
+    RUN_TEST(test_openLUKSVolumeWithStatus_popen_fail);
+    RUN_TEST(test_resizeLUKSVolume_passphrase_via_stdin);
+    RUN_TEST(test_addPassphraseKeyslot_old_passphrase_via_stdin);
+    RUN_TEST(test_addPassphraseKeyslot_failure_reported);
+    RUN_TEST(test_removeLegacyKeyslot_passphrase_via_stdin);
+    RUN_TEST(test_removeLegacyKeyslot_exit_codes);
+    RUN_TEST(test_no_echo_pipe_left_in_cryptsetup_commands);
 
     std::cout << "\n[createFilesystem]" << std::endl;
     RUN_TEST(test_createFilesystem_success);

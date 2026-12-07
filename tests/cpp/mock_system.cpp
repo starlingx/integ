@@ -16,12 +16,22 @@
  *   MOCK_PCLOSE_SEQ  - e.g. "0,0,0,256" (per-call pclose return values)
  *   MOCK_POPEN_SEQ   - e.g. "data1|data2|data3" (pipe-separated)
  *
+ * popen() in write mode ("w") models a command that the code feeds through
+ * stdin, as cryptsetupWithPassphrase() does: it is counted and recorded like
+ * system() (mock_get_system_count(), mock_get_last_system_cmd()), its exit
+ * status comes from MOCK_SYSTEM_SEQ / MOCK_SYSTEM_RC when pclose() is called,
+ * and the bytes written to it are kept for mock_get_last_popen_input().
+ * MOCK_POPEN_W_NULL=1 makes a write-mode popen() fail.
+ *
  * Call tracking (for assertions in tests):
  *   mock_reset_counts() - reset all counters
- *   mock_get_popen_count() - number of popen() calls since last reset
- *   mock_get_system_count() - number of system() calls since last reset
- *   mock_get_last_popen_cmd() - last command passed to popen()
- *   mock_get_last_system_cmd() - last command passed to system()
+ *   mock_get_popen_count() - number of read-mode popen() calls since reset
+ *   mock_get_system_count() - number of system() and write-mode popen()
+ *                             calls since last reset
+ *   mock_get_last_popen_cmd() - last command passed to read-mode popen()
+ *   mock_get_last_system_cmd() - last command passed to system() or to a
+ *                                write-mode popen()
+ *   mock_get_last_popen_input() - bytes written to the last write-mode popen()
  */
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +52,11 @@ static char s_last_popen_cmd[4096] = {0};
 static char s_last_system_cmd[4096] = {0};
 static char s_last_syslog_msg[4096] = {0};
 static int s_last_syslog_priority = 0;
+static char s_last_popen_input[4096] = {0};
+static size_t s_last_popen_input_len = 0;
+static FILE *s_w_stream = NULL;
+static char *s_w_buf = NULL;
+static size_t s_w_size = 0;
 
 extern "C" void mock_reset_counts() {
     s_popen_count = 0;
@@ -51,6 +66,8 @@ extern "C" void mock_reset_counts() {
     s_last_system_cmd[0] = '\0';
     s_last_syslog_msg[0] = '\0';
     s_last_syslog_priority = 0;
+    s_last_popen_input[0] = '\0';
+    s_last_popen_input_len = 0;
 }
 
 extern "C" int mock_get_popen_count() { return s_popen_count; }
@@ -60,6 +77,12 @@ extern "C" const char *mock_get_last_system_cmd() { return s_last_system_cmd; }
 extern "C" const char *mock_get_last_syslog_msg() { return s_last_syslog_msg; }
 extern "C" int mock_get_last_syslog_priority() { return s_last_syslog_priority; }
 extern "C" int mock_get_syslog_count() { return s_syslog_count; }
+extern "C" const char *mock_get_last_popen_input() {
+    return s_last_popen_input;
+}
+extern "C" size_t mock_get_last_popen_input_len() {
+    return s_last_popen_input_len;
+}
 
 /* ── Helpers ── */
 
@@ -121,7 +144,26 @@ extern "C" int system(const char *cmd) {
 }
 
 extern "C" FILE *popen(const char *cmd, const char *mode) {
-    (void)mode;
+    if (mode && mode[0] == 'w') {
+        /* Write mode: the code under test feeds the command's stdin. Model
+           it like system(): count it, record it, take the exit status from
+           the system sequence at pclose(). */
+        s_system_count++;
+        if (cmd) {
+            strncpy(s_last_system_cmd, cmd, sizeof(s_last_system_cmd) - 1);
+            s_last_system_cmd[sizeof(s_last_system_cmd) - 1] = '\0';
+        }
+        s_last_popen_input[0] = '\0';
+        s_last_popen_input_len = 0;
+        const char *w_null = getenv("MOCK_POPEN_W_NULL");
+        if (w_null && strcmp(w_null, "1") == 0)
+            return NULL;
+        free(s_w_buf);
+        s_w_buf = NULL;
+        s_w_size = 0;
+        s_w_stream = open_memstream(&s_w_buf, &s_w_size);
+        return s_w_stream;
+    }
     s_popen_count++;
     if (cmd) {
         strncpy(s_last_popen_cmd, cmd, sizeof(s_last_popen_cmd) - 1);
@@ -139,6 +181,16 @@ extern "C" FILE *popen(const char *cmd, const char *mode) {
 }
 
 extern "C" int pclose(FILE *fp) {
+    if (fp && fp == s_w_stream) {
+        fclose(fp);
+        s_w_stream = NULL;
+        s_last_popen_input_len = s_w_size < sizeof(s_last_popen_input) - 1
+                                 ? s_w_size : sizeof(s_last_popen_input) - 1;
+        if (s_w_buf)
+            memcpy(s_last_popen_input, s_w_buf, s_last_popen_input_len);
+        s_last_popen_input[s_last_popen_input_len] = '\0';
+        return next_seq_int("MOCK_SYSTEM_SEQ", "MOCK_SYSTEM_RC", 0);
+    }
     if (fp) fclose(fp);
     return next_seq_int("MOCK_PCLOSE_SEQ", "MOCK_PCLOSE_RC", 0);
 }
