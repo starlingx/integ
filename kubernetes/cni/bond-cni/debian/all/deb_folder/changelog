@@ -1,3 +1,10 @@
+bond-cni (1.0-709b4a474cc543eba3652da2d0206c35620bd82a) unstable; urgency=medium
+
+  * Updated using latest commit
+  * Updated golang to 1.26
+
+ -- Rakesh Boya <boya.rakesh@windriver.com>  Mon, 23 Nov 2026 01:38:02 -0500
+
 bond-cni (1.0-258926ad54a78e3dc070ab416cf79055e79c279a) unstable; urgency=medium
 
   * Updated using latest commit
