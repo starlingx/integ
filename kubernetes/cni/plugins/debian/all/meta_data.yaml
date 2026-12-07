@@ -1,11 +1,253 @@
 ---
 debname: golang-github-containernetworking-plugins
-debver: 1.9.1
+debver: 1.10.0
 dl_path:
-  name: v1.9.1.tar.gz
-  url: https://github.com/containernetworking/plugins/archive/refs/tags/v1.9.1.tar.gz
-  md5sum: c16856636b88b5604b76699f7bc83c96
-  sha256sum: 34bd82d47e981940751619c9cc44c095bb90bfcaf8d71865cbb822c37690a764
+  name: v1.10.0.tar.gz
+  url: https://github.com/containernetworking/plugins/archive/refs/tags/v1.10.0.tar.gz
+  md5sum: 027724c3126051b05e06b2f51090088f
+  sha256sum: 15a36f0a88e90704126d2d523a9704c4cab2439a4a19c9ac23961b31c2a311c6
+dl_hook: dl_hook
+dl_files:
+  # cyphar.com/go-pathrs v0.2.5
+  cyphar-libpathrs-go-pathrs-v0.2.5.tar.gz:
+    topdir: null
+    url: https://github.com/cyphar/libpathrs/archive/refs/tags/go-pathrs/v0.2.5.tar.gz
+    sha256sum: 0206cfe85ca2a326f819b266b0b8ff3d15ac2d0c6b5f294c93bfc417ef37e66c
+  # github.com/Masterminds/semver/v3 v3.4.0
+  Masterminds-semver-v3.4.0.tar.gz:
+    topdir: null
+    url: https://github.com/Masterminds/semver/archive/refs/tags/v3.4.0.tar.gz
+    sha256sum: 47f43127587cd7750f2054c9ebab8851a3ea2011aefd7cc5319624dac8810799
+  # github.com/Microsoft/go-winio v0.6.4
+  Microsoft-go-winio-v0.6.4.tar.gz:
+    topdir: null
+    url: https://github.com/Microsoft/go-winio/archive/refs/tags/v0.6.4.tar.gz
+    sha256sum: 3469542c0c9216363646900f01d769a70e93ff267ea81f0a02482614d3b74757
+  # github.com/Microsoft/hcsshim v0.15.0
+  Microsoft-hcsshim-v0.15.0.tar.gz:
+    topdir: null
+    url: https://github.com/Microsoft/hcsshim/archive/refs/tags/v0.15.0.tar.gz
+    sha256sum: 724d09a0078efa7369904b3b512d15f8b5650cae6ddb4e009ffdd80175fe8cee
+  # github.com/alexflint/go-filemutex v1.3.0
+  alexflint-go-filemutex-v1.3.0.tar.gz:
+    topdir: null
+    url: https://github.com/alexflint/go-filemutex/archive/refs/tags/v1.3.0.tar.gz
+    sha256sum: 40ca501c67cebe005bb168fac292b63e631ae09344963b5030d92872e6612306
+  # github.com/buger/jsonparser v1.6.1
+  buger-jsonparser-v1.6.1.tar.gz:
+    topdir: null
+    url: https://github.com/buger/jsonparser/archive/refs/tags/v1.6.1.tar.gz
+    sha256sum: 4b7b5f3a49b9775f56d9b649450c9945144625fb878e6f188a7a674bd93af861
+  # github.com/cespare/xxhash/v2 v2.3.0
+  cespare-xxhash-v2.3.0.tar.gz:
+    topdir: null
+    url: https://github.com/cespare/xxhash/archive/refs/tags/v2.3.0.tar.gz
+    sha256sum: 0e3dda07b03a5f3733506218860ecb2d50c0f01f16299b5d60902ef5158cbde5
+  # github.com/containerd/cgroups/v3 v3.1.3
+  containerd-cgroups-v3.1.3.tar.gz:
+    topdir: null
+    url: https://github.com/containerd/cgroups/archive/refs/tags/v3.1.3.tar.gz
+    sha256sum: 246d6751b872531ad22185549d6310e6f580a63647377c4ae744956f95e0a618
+  # github.com/containernetworking/cni v1.3.1
+  containernetworking-cni-v1.3.1.tar.gz:
+    topdir: null
+    url: https://github.com/containernetworking/cni/archive/refs/tags/v1.3.1.tar.gz
+    sha256sum: 98903a1993617c8692bc35cdbd1ed9577f1ea044fa476b0f378566ba8e52e56c
+  # github.com/coreos/go-iptables v0.8.0
+  coreos-go-iptables-v0.8.0.tar.gz:
+    topdir: null
+    url: https://github.com/coreos/go-iptables/archive/refs/tags/v0.8.0.tar.gz
+    sha256sum: 77eb68017d6e5257759f8b6f4de9541a8ac59d384dbcc66f8a2e9def475391e3
+  # github.com/coreos/go-systemd/v22 v22.7.0
+  coreos-go-systemd-v22.7.0.tar.gz:
+    topdir: null
+    url: https://github.com/coreos/go-systemd/archive/refs/tags/v22.7.0.tar.gz
+    sha256sum: ff64fccd64a70123d513f979ea7a97f42300d7af33303890c1ab491f57a311ea
+  # github.com/cyphar/filepath-securejoin v0.7.0
+  cyphar-filepath-securejoin-v0.7.0.tar.gz:
+    topdir: null
+    url: https://github.com/cyphar/filepath-securejoin/archive/refs/tags/v0.7.0.tar.gz
+    sha256sum: f3bef272555f9ffefff504762ec92235cfe50891dedba1c2281d970323d7c367
+  # github.com/go-logr/logr v1.4.4
+  go-logr-logr-v1.4.4.tar.gz:
+    topdir: null
+    url: https://github.com/go-logr/logr/archive/refs/tags/v1.4.4.tar.gz
+    sha256sum: dd5617d2912ba1b2297a0d0f66316d00ec02e3f030630728cb48cb9c08392569
+  # github.com/go-logr/stdr v1.2.2
+  go-logr-stdr-v1.2.2.tar.gz:
+    topdir: null
+    url: https://github.com/go-logr/stdr/archive/refs/tags/v1.2.2.tar.gz
+    sha256sum: 37d975b280d884ca0d55a800bc6e47314b6e86268e56254f9d15d19ca9404eb8
+  # github.com/go-task/slim-sprig/v3 v3.0.0
+  go-task-slim-sprig-v3.0.0.tar.gz:
+    topdir: null
+    url: https://github.com/go-task/slim-sprig/archive/refs/tags/v3.0.0.tar.gz
+    sha256sum: 673b1acc819c60899e78b00f20da2b8270a0e370c01d3def9cda0a86167881fb
+  # github.com/godbus/dbus/v5 v5.2.4
+  godbus-dbus-v5.2.4.tar.gz:
+    topdir: null
+    url: https://github.com/godbus/dbus/archive/refs/tags/v5.2.4.tar.gz
+    sha256sum: 1e7f81d4c63381918e09c594a52b16cdb8e0aa90dd263ec53794f04d0e0d8018
+  # github.com/google/go-cmp v0.7.0
+  google-go-cmp-v0.7.0.tar.gz:
+    topdir: null
+    url: https://github.com/google/go-cmp/archive/refs/tags/v0.7.0.tar.gz
+    sha256sum: c98f4f998ad8134b26816500b5c4c5cd6329905c0610b0c1f031efe7fbb469af
+  # github.com/google/nftables v0.3.0
+  google-nftables-v0.3.0.tar.gz:
+    topdir: null
+    url: https://github.com/google/nftables/archive/refs/tags/v0.3.0.tar.gz
+    sha256sum: 177916fe1b9ff8cd7c5675973399e1ee2f38577ba5f97aecb4accdadebbce5ed
+  # github.com/google/pprof v0.0.0-20260402051712-545e8a4df936
+  google-pprof-545e8a4df936.tar.gz:
+    topdir: null
+    url: https://github.com/google/pprof/archive/545e8a4df9364095d66e521b8f515f7af961e653.tar.gz
+    sha256sum: cbbaa59897eb698ff8d0c96568f87f8df89663cac60fdd4d691dcd5395724152
+  # github.com/google/uuid v1.6.0
+  google-uuid-v1.6.0.tar.gz:
+    topdir: null
+    url: https://github.com/google/uuid/archive/refs/tags/v1.6.0.tar.gz
+    sha256sum: ee63376b5675376c60e055ed66e5f3651ccc703bd580c022b8ad00cea309252d
+  # github.com/insomniacslk/dhcp v0.0.0-20260719225207-c76316d4aa82
+  insomniacslk-dhcp-c76316d4aa82.tar.gz:
+    topdir: null
+    url: https://github.com/insomniacslk/dhcp/archive/c76316d4aa825673b208730779843d0711021e81.tar.gz
+    sha256sum: b45ba43790bba8c09fc8445e7d91377e76e31cdbf4c527551b93e381e5278ede
+  # github.com/josharian/native v1.1.0
+  josharian-native-v1.1.0.tar.gz:
+    topdir: null
+    url: https://github.com/josharian/native/archive/refs/tags/v1.1.0.tar.gz
+    sha256sum: 494efb298dce0716fe01209a12055c424fa12e891eaf05c647637f25d9e3e0cd
+  # github.com/mattn/go-shellwords v1.0.16
+  mattn-go-shellwords-v1.0.16.tar.gz:
+    topdir: null
+    url: https://github.com/mattn/go-shellwords/archive/refs/tags/v1.0.16.tar.gz
+    sha256sum: 2998129c6459ee8cb4c2d17927ed0976f04d04f08b6a6796480433752c707229
+  # github.com/mdlayher/netlink v1.11.2
+  mdlayher-netlink-v1.11.2.tar.gz:
+    topdir: null
+    url: https://github.com/mdlayher/netlink/archive/refs/tags/v1.11.2.tar.gz
+    sha256sum: 902fd37fb72bf7b5e0e1f41579402988fcf10096c96cc927b32e8dcc820c5df1
+  # github.com/mdlayher/packet v1.1.2
+  mdlayher-packet-v1.1.2.tar.gz:
+    topdir: null
+    url: https://github.com/mdlayher/packet/archive/refs/tags/v1.1.2.tar.gz
+    sha256sum: e9835cf7be2840c5c1a6284d253cc0952b65b7fca8b3253328cccdf8f3fa7dbc
+  # github.com/mdlayher/socket v0.6.1
+  mdlayher-socket-v0.6.1.tar.gz:
+    topdir: null
+    url: https://github.com/mdlayher/socket/archive/refs/tags/v0.6.1.tar.gz
+    sha256sum: a638875c80b00c1327586e58132f535c79383870b10636e1e95ad3421bb3c599
+  # github.com/networkplumbing/go-nft v0.4.0
+  networkplumbing-go-nft-v0.4.0.tar.gz:
+    topdir: null
+    url: https://github.com/networkplumbing/go-nft/archive/refs/tags/v0.4.0.tar.gz
+    sha256sum: f62b62631f0fd704161aa76ab94ebbccaefd39cab477061717712002ac911c05
+  # github.com/onsi/ginkgo/v2 v2.34.0
+  onsi-ginkgo-v2.34.0.tar.gz:
+    topdir: null
+    url: https://github.com/onsi/ginkgo/archive/refs/tags/v2.34.0.tar.gz
+    sha256sum: 9cd5811ee60700e138061c426722c79f41c83ea9c7737168ccc3979e851ff21b
+  # github.com/onsi/gomega v1.44.0
+  onsi-gomega-v1.44.0.tar.gz:
+    topdir: null
+    url: https://github.com/onsi/gomega/archive/refs/tags/v1.44.0.tar.gz
+    sha256sum: e46be4011571df2615dfc618007eebde5f4f9c9a14b817285de1ed795292cea2
+  # github.com/opencontainers/selinux v1.15.1
+  opencontainers-selinux-v1.15.1.tar.gz:
+    topdir: null
+    url: https://github.com/opencontainers/selinux/archive/refs/tags/v1.15.1.tar.gz
+    sha256sum: d38db799fbb67e15d5fe5f4efee219e64add3d74dff5d823e9de44b1be28ab3a
+  # github.com/pierrec/lz4/v4 v4.1.21
+  pierrec-lz4-v4.1.21.tar.gz:
+    topdir: null
+    url: https://github.com/pierrec/lz4/archive/refs/tags/v4.1.21.tar.gz
+    sha256sum: 8b8d3f7b3fe39ce4ae117b45949d6dbb9c496e719d87a2d7c2ce33ad0228e53a
+  # github.com/pkg/errors v0.9.1
+  pkg-errors-v0.9.1.tar.gz:
+    topdir: null
+    url: https://github.com/pkg/errors/archive/refs/tags/v0.9.1.tar.gz
+    sha256sum: 56bfd893023daa498508bfe161de1be83299fcf15376035e7df79cbd7d6fa608
+  # github.com/safchain/ethtool v0.7.0
+  safchain-ethtool-v0.7.0.tar.gz:
+    topdir: null
+    url: https://github.com/safchain/ethtool/archive/refs/tags/v0.7.0.tar.gz
+    sha256sum: 4c991abe432201d52057c5faae3282d56c2793243897683f286c96e5e2b2b18f
+  # github.com/sirupsen/logrus v1.10.2
+  sirupsen-logrus-v1.10.2.tar.gz:
+    topdir: null
+    url: https://github.com/sirupsen/logrus/archive/refs/tags/v1.10.2.tar.gz
+    sha256sum: 8a36bd142efe532be2e293fae0c3b2555c9522df3f2f0aa9bf9db83f5d86383f
+  # github.com/u-root/uio v0.0.0-20240224005618-d2acac8f3701
+  u-root-uio-d2acac8f3701.tar.gz:
+    topdir: null
+    url: https://github.com/u-root/uio/archive/d2acac8f37018c514adec45c51f58eace3795df4.tar.gz
+    sha256sum: f25164c2a3f1d161408640e06f61df29284add391dec38fa586bdf2b4dc504d8
+  # github.com/vishvananda/netlink v1.3.1
+  vishvananda-netlink-v1.3.1.tar.gz:
+    topdir: null
+    url: https://github.com/vishvananda/netlink/archive/refs/tags/v1.3.1.tar.gz
+    sha256sum: 61c9832054c4a68b9459f4b60c90fef273adb1c7ab8d85a634da7220960e1186
+  # github.com/vishvananda/netns v0.0.5
+  vishvananda-netns-v0.0.5.tar.gz:
+    topdir: null
+    url: https://github.com/vishvananda/netns/archive/refs/tags/v0.0.5.tar.gz
+    sha256sum: 745c35e848d0decde763848ceb0347290ad48287e9640d021628f32e888dd93e
+  # go.opentelemetry.io/auto/sdk v1.2.1
+  open-telemetry-opentelemetry-go-instrumentation-sdk-v1.2.1.tar.gz:
+    topdir: null
+    url: https://github.com/open-telemetry/opentelemetry-go-instrumentation/archive/refs/tags/sdk/v1.2.1.tar.gz
+    sha256sum: 7556703696704f18af8de85e4b545cd7e92329ecfd98d11bf4bcb700497d9192
+  # go.opentelemetry.io/otel v1.47.0, go.opentelemetry.io/otel/log v1.47.0, go.opentelemetry.io/otel/metric v1.47.0, go.opentelemetry.io/otel/sdk v1.47.0, go.opentelemetry.io/otel/trace v1.47.0
+  open-telemetry-opentelemetry-go-v1.47.0.tar.gz:
+    topdir: null
+    url: https://github.com/open-telemetry/opentelemetry-go/archive/refs/tags/v1.47.0.tar.gz
+    sha256sum: 4a4ec5bded4ac64faa69ce44a6c63ed142cd07f289b15c9b9e9ea9b6f7e7c706
+  # go.yaml.in/yaml/v3 v3.0.5
+  yaml-go-yaml-v3.0.5.tar.gz:
+    topdir: null
+    url: https://github.com/yaml/go-yaml/archive/refs/tags/v3.0.5.tar.gz
+    sha256sum: ee53cdc11215b3c9c5edf265dfb1d61c6f763c58e2525ef37284c895cc0a8447
+  # golang.org/x/mod v0.41.0
+  golang-mod-v0.41.0.tar.gz:
+    topdir: null
+    url: https://github.com/golang/mod/archive/refs/tags/v0.41.0.tar.gz
+    sha256sum: 6b3e97e35a13b92c2d61ffebe2896afd91cb1cb667a3177a5ef5173b258d19e3
+  # golang.org/x/net v0.59.0
+  golang-net-v0.59.0.tar.gz:
+    topdir: null
+    url: https://github.com/golang/net/archive/refs/tags/v0.59.0.tar.gz
+    sha256sum: afff518f5041aa143356d90cf37817c3778740643191b1d6d45f7822e1663289
+  # golang.org/x/sync v0.24.0
+  golang-sync-v0.24.0.tar.gz:
+    topdir: null
+    url: https://github.com/golang/sync/archive/refs/tags/v0.24.0.tar.gz
+    sha256sum: b8479fab8cb54bb6ed083cdb2d492db19be873680397ca55bcf19c807c899b23
+  # golang.org/x/sys v0.49.0
+  golang-sys-v0.49.0.tar.gz:
+    topdir: null
+    url: https://github.com/golang/sys/archive/refs/tags/v0.49.0.tar.gz
+    sha256sum: 8c51f17112a4713a16ad8c03b3d07ae025ebc61d735b8586b2366e8d58cb6d98
+  # golang.org/x/text v0.42.0
+  golang-text-v0.42.0.tar.gz:
+    topdir: null
+    url: https://github.com/golang/text/archive/refs/tags/v0.42.0.tar.gz
+    sha256sum: af9793f251b861afbe0619857900726014bb9baef4cbff2167fcebdac2acc690
+  # golang.org/x/tools v0.50.0
+  golang-tools-v0.50.0.tar.gz:
+    topdir: null
+    url: https://github.com/golang/tools/archive/refs/tags/v0.50.0.tar.gz
+    sha256sum: 22d397e6b0a3040aae4fbc6fccb7738b31575a86b754b8604892353f195368a2
+  # google.golang.org/protobuf v1.36.12
+  protocolbuffers-protobuf-go-v1.36.12.tar.gz:
+    topdir: null
+    url: https://github.com/protocolbuffers/protobuf-go/archive/refs/tags/v1.36.12.tar.gz
+    sha256sum: 23a247d69c52872ecbfd6bcbee3216793b2672fa5a7b99497777bf9c3563756f
+  # sigs.k8s.io/knftables v0.0.22
+  kubernetes-sigs-knftables-v0.0.22.tar.gz:
+    topdir: null
+    url: https://github.com/kubernetes-sigs/knftables/archive/refs/tags/v0.0.22.tar.gz
+    sha256sum: 84c639693a2554ccea941f2b11e28e28599aeb07314e4b82a0d534b78258b806
 revision:
   dist: $STX_DIST
   PKG_GITREVCOUNT: true
