@@ -221,9 +221,6 @@ networking/ovs-access-monitor/
 ├── systemd/
 │   └── ovs-access-monitor.service      ← systemd unit file
 └── debian/
-    ├── bullseye/
-    │   ├── meta_data.yaml
-    │   └── deb_folder/
     └── trixie/
         ├── meta_data.yaml
         └── deb_folder/

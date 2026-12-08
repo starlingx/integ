@@ -27,7 +27,7 @@ import socket
 _MGR_PATH = os.path.join(
     os.path.dirname(__file__), '..', '..',
     'ceph', 'ceph', 'debian',
-    os.environ.get('STX_DEBIAN_VARIANT', 'bullseye'),
+    os.environ.get('STX_DEBIAN_VARIANT', 'trixie'),
     'files',
     'mgr-restful-plugin.py')
 
