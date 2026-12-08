@@ -79,6 +79,118 @@ static bool runCmd(const string &cmd, string &result) {
 
 /* ***********************************************************************
  *
+ * Name       : sha256sumOfInput
+ *
+ * Description: Runs sha256sum directly (no shell), writes input to its
+ *              stdin and returns its output with the trailing newline
+ *              removed, for example "<64 hex digits>  -".
+ *
+ *              The HWID passphrase is SHA256 of hardware identifiers that
+ *              only root can read. They were passed as
+ *                  echo -n "<identifiers>" | sha256sum
+ *              which put them on the "sh -c" command line, where any user
+ *              could read them from the process list and compute the
+ *              passphrase. Here they never appear on any command line.
+ *
+ *              The output is byte for byte what the old command gave, so
+ *              existing vaults still open. The command is fixed, so no
+ *              input reaches a shell.
+ *
+ * Returns    : true if sha256sum ran and exited 0.
+ *
+ * ************************************************************************/
+static bool sha256sumOfInput(const string &input, string &result) {
+    result.clear();
+    int toChild[2];
+    int fromChild[2];
+    if (pipe(toChild) != 0)
+        return false;
+    if (pipe(fromChild) != 0) {
+        close(toChild[0]);
+        close(toChild[1]);
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(toChild[0]);
+        close(toChild[1]);
+        close(fromChild[0]);
+        close(fromChild[1]);
+        return false;
+    }
+    if (pid == 0) {
+        // child: stdin from toChild, stdout to fromChild
+        dup2(toChild[0], STDIN_FILENO);
+        dup2(fromChild[1], STDOUT_FILENO);
+        close(toChild[0]);
+        close(toChild[1]);
+        close(fromChild[0]);
+        close(fromChild[1]);
+        execlp("sha256sum", "sha256sum", static_cast<char *>(NULL));
+        _exit(127);
+    }
+
+    close(toChild[0]);
+    close(fromChild[1]);
+
+    // Do not die if sha256sum exits before reading all of its input.
+    struct sigaction ignore;
+    struct sigaction previous;
+    memset(&ignore, 0, sizeof(ignore));
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    sigaction(SIGPIPE, &ignore, &previous);
+
+    bool wroteAll = true;
+    size_t done = 0;
+    while (done < input.size()) {
+        ssize_t n = write(toChild[1], input.data() + done,
+                          input.size() - done);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            wroteAll = false;
+            break;
+        }
+        done += static_cast<size_t>(n);
+    }
+    close(toChild[1]);
+    sigaction(SIGPIPE, &previous, NULL);
+
+    char buf[256];
+    for (;;) {
+        ssize_t n = read(fromChild[0], buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        result.append(buf, static_cast<size_t>(n));
+    }
+    close(fromChild[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            result.clear();
+            return false;
+        }
+    }
+    if (!wroteAll || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        result.clear();
+        return false;
+    }
+    // Same trimming as runCmd(): drop the final character (the newline).
+    if (!result.empty())
+        result = result.substr(0, result.size() - 1);
+    return true;
+}
+
+/* ***********************************************************************
+ *
  * Name       : LegacyHWIDPassphraseGenerator
  *
  * Description: Legacy passphrase generator.
@@ -108,8 +220,12 @@ class LegacyHWIDPassphraseGenerator : public PassphraseGenerator {
             string concat_string = system_uuid + baseboard_serial +
                                    chassis_serial;
 
-            if (!runCmd("echo -n \"" + concat_string + "\" | sha256sum",
-                        shaPhrase))
+            bool hashed = sha256sumOfInput(concat_string, shaPhrase);
+            clearSensitiveString(concat_string);
+            clearSensitiveString(system_uuid);
+            clearSensitiveString(baseboard_serial);
+            clearSensitiveString(chassis_serial);
+            if (!hashed)
                 throw runtime_error("SHA256 execution failed.");
 
             return true;
@@ -140,8 +256,9 @@ class HWIDSystemUUIDGenerator : public PassphraseGenerator {
                 throw runtime_error(
                     "system_uuid: Command execution failed.");
 
-            if (!runCmd("echo -n \"" + system_uuid + "\" | sha256sum",
-                        shaPhrase))
+            bool hashed = sha256sumOfInput(system_uuid, shaPhrase);
+            clearSensitiveString(system_uuid);
+            if (!hashed)
                 throw runtime_error("SHA256 execution failed.");
 
             return true;

@@ -27,6 +27,8 @@
 #include <ctime>
 #include <type_traits>
 #include <atomic>
+#include <climits>
+#include <stdexcept>
 #include "PassphraseGenerator.h"
 #define CONTROLLER_0 "controller-0"
 #define CONTROLLER_1 "controller-1"
@@ -234,11 +236,18 @@ bool createDirectory(const char *directoryPath) {
  * Description: This function is responsible for checking the vaultSize
  *
  * Note:       If the size is not specified or is invalid, it sets a default
- *             size of 256 megabytes.
+ *             size of 256 megabytes. A value that has no number, a number
+ *             too large for an int, or a G size that overflows when it is
+ *             converted to megabytes is invalid; it is logged and the
+ *             default is used, so the caller never sees an exception.
+ *             If valid is given, it is set to false for such a value, so a
+ *             caller can tell "no usable number" from the default size.
  *
  * ************************************************************************/
-int checkVaultSize(const char *vaultSize) {
+int checkVaultSize(const char *vaultSize, bool *valid) {
     int size = 256;
+    if (valid)
+        *valid = true;
     // Convert const char* to string
     string vaultSizeStr = vaultSize;
     // Find the first non-numeric character
@@ -247,12 +256,31 @@ int checkVaultSize(const char *vaultSize) {
         // Extract the numeric portion and the suffix
         string sizeStr = vaultSizeStr.substr(0, firstNonNumeric);
         string suffix = vaultSizeStr.substr(firstNonNumeric);
-        // Convert the extracted string to an integer
-        size = stoi(sizeStr);
+        // Convert the extracted string to an integer. stoi() throws when
+        // there is no digit (for example "G") or the number does not fit
+        // in an int.
+        bool validNumber = true;
+        try {
+            size = stoi(sizeStr);
+        } catch (const std::exception &) {
+            validNumber = false;
+        }
         // Determine the multiplier based on the suffix
-        if (suffix == "M") {
+        if (!validNumber) {
+            if (valid)
+                *valid = false;
+            log("Invalid vault file size provided: " + string(vaultSize) +
+                ". Using default size for vault file creation.", LOG_WARNING);
+            size = 256;
+        } else if (suffix == "M") {
             // Megabytes
             size *= 1;
+        } else if (suffix == "G" && size > INT_MAX / 1024) {
+            if (valid)
+                *valid = false;
+            log("Vault file size too large: " + string(vaultSize) +
+                ". Using default size for vault file creation.", LOG_WARNING);
+            size = 256;
         } else if (suffix == "G") {
             // Gigabytes
             size *= 1024;
@@ -277,6 +305,9 @@ int checkVaultSize(const char *vaultSize) {
                   " Using default size of 256MB", LOG_INFO);
     }
     return size;
+}
+int checkVaultSize(const char *vaultSize) {
+    return checkVaultSize(vaultSize, NULL);
 }
 /* ***********************************************************************
  *
@@ -1765,8 +1796,8 @@ int handleResize(string &passphrase, string &volName) {
                         passphrase.c_str())) {
             // Assigning values to attributes used to write
             // created_luks.json
-            sizeStr = to_string(defaultsize);
-            luksConfig.vaultSize = (sizeStr + "M").c_str();
+            sizeStr = to_string(defaultsize) + "M";
+            luksConfig.vaultSize = sizeStr.c_str();
             json_object_object_add(attributesObj, "PASSPHRASE_TYPE",
                 json_object_new_string(createdLuksConfig.passphraseType));
             json_object_object_add(attributesObj, "VAULT_FILE",
@@ -1854,6 +1885,145 @@ int handleResize(string &passphrase, string &volName) {
 }
 /* ***********************************************************************
  *
+ * Name       : readRecordedVaultSizeMB
+ *
+ * Description: Returns the VAULT_SIZE recorded in created_luks.json, in MB,
+ *              or 0 if the file is absent or cannot be read. It writes no
+ *              log lines and runs no commands, so it is safe to use where
+ *              the file may legitimately be missing or damaged.
+ *
+ * ************************************************************************/
+int readRecordedVaultSizeMB() {
+    int sizeMB = 0;
+    json_object *root = json_object_from_file(createdConfigFile);
+    if (!root)
+        return 0;
+    json_object *volumes = NULL;
+    json_object *sizeObj = NULL;
+    if (json_object_object_get_ex(root, "luksvolumes", &volumes) &&
+        json_object_is_type(volumes, json_type_array) &&
+        json_object_array_length(volumes) > 0) {
+        json_object *volumeObj = json_object_array_get_idx(volumes, 0);
+        if (json_object_object_get_ex(volumeObj, "VAULT_SIZE", &sizeObj) &&
+            json_object_is_type(sizeObj, json_type_string)) {
+            bool valid = true;
+            sizeMB = checkVaultSize(json_object_get_string(sizeObj), &valid);
+            if (!valid)
+                sizeMB = 0;
+        }
+    }
+    json_object_put(root);
+    return sizeMB;
+}
+/* ***********************************************************************
+ *
+ * Name       : getVaultImageSizeMB
+ *
+ * Description: Returns the size of the vault image file in whole MB, or 0
+ *              if it cannot be read.
+ *
+ * ************************************************************************/
+int getVaultImageSizeMB(const string &vaultFile) {
+    struct stat st;
+    if (stat(vaultFile.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+        return 0;
+    return static_cast<int>(st.st_size / (1024 * 1024));
+}
+enum VaultResizeResult {
+    VAULT_RESIZE_OK,
+    VAULT_RESIZE_FAILED,
+    VAULT_RESIZE_UNMOUNTED
+};
+/* ***********************************************************************
+ *
+ * Name       : resizeVaultIfNeeded
+ *
+ * Description: Grows an open and mounted vault when luks_config.json asks
+ *              for a larger VAULT_SIZE than created_luks.json records.
+ *
+ *              main() calls this after handleLegacyPassphraseMigration()
+ *              has opened and mounted the vault. That handler returns
+ *              true on success, so on that path handleResize(), the only
+ *              other code that grows the vault, is not reached.
+ *
+ *              A failed resize with the vault still mounted is not fatal.
+ *              The vault keeps its current size and created_luks.json is
+ *              left unchanged, so the resize is tried again at the next
+ *              start. There is deliberately no fall back to
+ *              initialVolCreate(). If the vault cannot be mounted again
+ *              after a failed resize, the caller must stop: the mount path
+ *              is then a plain directory on the root filesystem.
+ *
+ * Returns    : VAULT_RESIZE_OK if no resize was needed or it succeeded,
+ *              VAULT_RESIZE_FAILED if it failed and the vault is mounted,
+ *              VAULT_RESIZE_UNMOUNTED if it failed and the vault could not
+ *              be mounted again.
+ *
+ * ************************************************************************/
+VaultResizeResult resizeVaultIfNeeded(const string &passphrase) {
+    json_object *jsonConfig = NULL;
+    json_object *jsonCreated = NULL;
+    LuksConfig luksConfig;
+    CreatedLuksConfig createdLuksConfig;
+    VaultResizeResult result = VAULT_RESIZE_OK;
+
+    if (parseJSONConfig(configFile, luksConfig, &jsonConfig) &&
+        parseJSONConfig(createdConfigFile, createdLuksConfig,
+                        &jsonCreated)) {
+        int wanted = checkVaultSize(luksConfig.vaultSize);
+        int current = checkVaultSize(createdLuksConfig.vaultSize);
+        if (wanted > current) {
+            log("Resizing the vault file from " + to_string(current) +
+                "M to " + to_string(wanted) + "M.", LOG_INFO);
+            if (resizeVault(createdLuksConfig.vaultFile, wanted,
+                            createdLuksConfig.volName,
+                            createdLuksConfig.mountPath,
+                            passphrase.c_str())) {
+                // Record the new size and keep every other field, such as
+                // PASSPHRASE_TYPE and LEGACY_KEYSLOT_REMOVED, as they are.
+                json_object *volumes = NULL;
+                if (json_object_object_get_ex(jsonCreated, "luksvolumes",
+                                              &volumes)) {
+                    json_object *volumeObj =
+                        json_object_array_get_idx(volumes, 0);
+                    string newSize = to_string(wanted) + "M";
+                    json_object_object_add(volumeObj, "VAULT_SIZE",
+                        json_object_new_string(newSize.c_str()));
+                    if (!writeJSONToFile(createdConfigFile, jsonCreated)) {
+                        log("Error writing JSON file.", LOG_ERR);
+                        result = VAULT_RESIZE_FAILED;
+                    }
+                }
+            } else {
+                result = VAULT_RESIZE_FAILED;
+                log("Resize failed. The vault keeps its current size and "
+                    "the resize is retried at the next start.", LOG_ERR);
+                // resizeVault() unmounts the vault first. If a later step
+                // failed, mount it again so the platform keeps working.
+                string mountpointCmd = "/usr/bin/mountpoint -q " +
+                                       string(createdLuksConfig.mountPath);
+                if (system(mountpointCmd.c_str()) != 0) {
+                    if (!remountFilesystem(createdLuksConfig.volName,
+                                           createdLuksConfig.mountPath)) {
+                        log("Could not mount the vault again after the "
+                            "failed resize.", LOG_ERR);
+                        result = VAULT_RESIZE_UNMOUNTED;
+                    }
+                }
+            }
+        }
+    } else {
+        log("Cannot read the vault configuration; skipping the vault size "
+            "check.", LOG_WARNING);
+    }
+    if (jsonConfig)
+        json_object_put(jsonConfig);
+    if (jsonCreated)
+        json_object_put(jsonCreated);
+    return result;
+}
+/* ***********************************************************************
+ *
  * Name       : initialVolCreate
  *
  * Description: This function reads the default configuration file and
@@ -1867,6 +2037,7 @@ int handleResize(string &passphrase, string &volName) {
 int initialVolCreate(string &passphrase, string &volName) {
     int rc = 0;
     int size, status;
+    bool vaultExisted = false;
     size_t lastSlashPos;
     string log_message, sizeStr, ppType;
     string modifiedVaultFile, mountPath, statusCommand;
@@ -1907,6 +2078,7 @@ int initialVolCreate(string &passphrase, string &volName) {
     if ((access(luksConfig.vaultFile, F_OK) == 0) ||
            (access(modifiedVaultFile.c_str(), F_OK) == 0)) {
         // The vault file exists, proceed to unseal
+        vaultExisted = true;
         statusCommand = "cryptsetup status " +
             string(luksConfig.volName) + " 2>/dev/null";
         status = system(statusCommand.c_str());
@@ -2017,9 +2189,21 @@ int initialVolCreate(string &passphrase, string &volName) {
     }
     // Assigning values to attributes used to write created_luks.json
     size = checkVaultSize(luksConfig.vaultSize);
-    sizeStr = to_string(size);
+    if (vaultExisted) {
+        // An existing vault keeps the size it has. luks_config.json only
+        // says what size is wanted, and a resize may have failed or not
+        // run yet, so recording the wanted size would hide the difference
+        // and the resize would never be tried again. Keep the size that
+        // was recorded; if that is unknown, use the size of the image.
+        int knownSize = readRecordedVaultSizeMB();
+        if (knownSize <= 0)
+            knownSize = getVaultImageSizeMB(modifiedVaultFile);
+        if (knownSize > 0)
+            size = knownSize;
+    }
+    sizeStr = to_string(size) + "M";
     ppType = getPassPhraseType();
-    createdLuksConfig.vaultSize = (sizeStr + "M").c_str();
+    createdLuksConfig.vaultSize = sizeStr.c_str();
     createdLuksConfig.vaultFile = modifiedVaultFile.c_str();
     createdLuksConfig.volName = luksConfig.volName;
     createdLuksConfig.mountPath = mountPath.c_str();
@@ -2291,6 +2475,23 @@ int main() {
                         "Error code: " + to_string(rc), LOG_ERR);
                     return rc;
                 }
+            }
+        } else {
+            // The handler opened and mounted the vault, so handleResize()
+            // is not reached. Still grow the vault if a larger size is
+            // configured. A failure with the vault still mounted is logged
+            // and the vault stays usable. If the vault is left unmounted,
+            // stop here: the later steps would write to the root
+            // filesystem, and the sync would push an empty directory to
+            // the peer controller.
+            VaultResizeResult resizeResult = resizeVaultIfNeeded(passphrase);
+            if (resizeResult == VAULT_RESIZE_UNMOUNTED) {
+                log("Vault resize failed and the vault is not mounted. "
+                    "Exiting.", LOG_ERR);
+                return 1;
+            } else if (resizeResult == VAULT_RESIZE_FAILED) {
+                log("Vault resize did not complete; continuing with the "
+                    "current vault size.", LOG_WARNING);
             }
         }
     } else {

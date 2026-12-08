@@ -19,6 +19,8 @@
 #include <syslog.h>
 #include <json-c/json.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <cstdio>
 #include "../../filesystem/luks/src/encryption/PassphraseGenerator.h"
 
 /* Forward declarations of functions from luks-fs-mgr.cpp */
@@ -162,6 +164,29 @@ void test_checkVaultSize_exact_minimum() {
 
 void test_checkVaultSize_large_gigabytes() {
     ASSERT_EQ(checkVaultSize("2G"), 2048);
+}
+
+void test_checkVaultSize_no_digit_does_not_throw() {
+    reset_mocks();
+    ASSERT_EQ(checkVaultSize("G"), 256);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "Invalid vault file size");
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_WARNING);
+    ASSERT_EQ(checkVaultSize("abc"), 256);
+    ASSERT_EQ(checkVaultSize("-512M"), 256);
+}
+
+void test_checkVaultSize_number_too_large_does_not_throw() {
+    reset_mocks();
+    ASSERT_EQ(checkVaultSize("99999999999M"), 256);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "Invalid vault file size");
+}
+
+void test_checkVaultSize_gigabytes_overflow() {
+    reset_mocks();
+    ASSERT_EQ(checkVaultSize("3000000G"), 256);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "Vault file size too large");
+    /* the largest G value that still fits */
+    ASSERT_EQ(checkVaultSize("2097151G"), 2097151 * 1024);
 }
 
 void test_isMountPathValid_valid() {
@@ -2427,6 +2452,366 @@ void test_no_echo_pipe_left_in_cryptsetup_commands() {
     ASSERT_TRUE(strstr(mock_get_last_system_cmd(), "echo") == NULL);
 }
 
+
+/* ================================================================
+ * Vault resize (bug fixes): resizeVaultIfNeeded() after the migration
+ * handler, and the size that initialVolCreate() records.
+ * ================================================================ */
+/* Must match the enum in luks-fs-mgr.cpp. */
+enum VaultResizeResult {
+    VAULT_RESIZE_OK,
+    VAULT_RESIZE_FAILED,
+    VAULT_RESIZE_UNMOUNTED
+};
+extern VaultResizeResult resizeVaultIfNeeded(const std::string &passphrase);
+extern int readRecordedVaultSizeMB();
+extern int getVaultImageSizeMB(const std::string &vaultFile);
+
+static void write_vault_json(const char *path, const char *vaultFile,
+                             const char *size, bool created) {
+    std::ofstream f(path);
+    f << "{ \"luksvolumes\": [{"
+      << "\"VAULT_FILE\": \"" << vaultFile << "\","
+      << "\"VAULT_SIZE\": \"" << size << "\","
+      << "\"VOL_NAME\": \"luks_vol\","
+      << "\"MOUNT_PATH\": \"/var/luks/stx/luks_fs\"";
+    if (created)
+        f << ",\"PASSPHRASE_TYPE\": \"HWID_V2\","
+          << "\"LEGACY_KEYSLOT_REMOVED\": true";
+    f << "}]}";
+}
+
+/* Value of one key of the first volume in a json file, "" if absent. */
+static std::string vault_json_field(const char *path, const char *key) {
+    std::string result;
+    json_object *root = json_object_from_file(path);
+    if (!root)
+        return result;
+    json_object *vols = NULL, *val = NULL;
+    if (json_object_object_get_ex(root, "luksvolumes", &vols) &&
+        json_object_array_length(vols) > 0 &&
+        json_object_object_get_ex(json_object_array_get_idx(vols, 0), key,
+                                  &val))
+        result = json_object_to_json_string(val);
+    json_object_put(root);
+    return result;
+}
+
+static void make_sparse_file(const char *path, off_t bytes) {
+    FILE *f = fopen(path, "w");
+    if (f) {
+        (void)!ftruncate(fileno(f), bytes);
+        fclose(f);
+    }
+}
+
+void test_resizeVaultIfNeeded_not_needed() {
+    reset_mocks();
+    const char *cfg = "/tmp/test_rvin_cfg1.json";
+    const char *created = "/tmp/test_rvin_cre1.json";
+    write_vault_json(cfg, "/var/luks/stx/vault.img", "256M", false);
+    write_vault_json(created, "/var/luks/stx/vault.img", "256M", true);
+    const char *savedCfg = configFile, *savedCreated = createdConfigFile;
+    configFile = cfg;
+    createdConfigFile = created;
+    mock_reset_counts();
+
+    ASSERT_EQ(resizeVaultIfNeeded("pass"), VAULT_RESIZE_OK);
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_EQ(vault_json_field(created, "VAULT_SIZE"), std::string("\"256M\""));
+
+    configFile = savedCfg;
+    createdConfigFile = savedCreated;
+    remove(cfg);
+    remove(created);
+}
+
+void test_resizeVaultIfNeeded_smaller_config_does_nothing() {
+    reset_mocks();
+    const char *cfg = "/tmp/test_rvin_cfg2.json";
+    const char *created = "/tmp/test_rvin_cre2.json";
+    write_vault_json(cfg, "/var/luks/stx/vault.img", "256M", false);
+    write_vault_json(created, "/var/luks/stx/vault.img", "512M", true);
+    const char *savedCfg = configFile, *savedCreated = createdConfigFile;
+    configFile = cfg;
+    createdConfigFile = created;
+    mock_reset_counts();
+
+    ASSERT_EQ(resizeVaultIfNeeded("pass"), VAULT_RESIZE_OK);
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_EQ(vault_json_field(created, "VAULT_SIZE"), std::string("\"512M\""));
+
+    configFile = savedCfg;
+    createdConfigFile = savedCreated;
+    remove(cfg);
+    remove(created);
+}
+
+void test_resizeVaultIfNeeded_grows_and_keeps_other_fields() {
+    reset_mocks();
+    const char *cfg = "/tmp/test_rvin_cfg3.json";
+    const char *created = "/tmp/test_rvin_cre3.json";
+    write_vault_json(cfg, "/var/luks/stx/vault.img", "512M", false);
+    write_vault_json(created, "/var/luks/stx/vault.img", "256M", true);
+    const char *savedCfg = configFile, *savedCreated = createdConfigFile;
+    configFile = cfg;
+    createdConfigFile = created;
+    set_env("MOCK_SYSTEM_RC", "0");
+    mock_reset_counts();
+
+    ASSERT_EQ(resizeVaultIfNeeded("resize-pass"), VAULT_RESIZE_OK);
+    /* mount|grep, umount, truncate, e2fsck, cryptsetup resize, e2fsck,
+       resize2fs, mount */
+    ASSERT_EQ(mock_get_system_count(), 8);
+    ASSERT_STR_CONTAINS(mock_get_last_system_cmd(),
+                        "/usr/bin/mount /dev/mapper/luks_vol");
+    ASSERT_EQ(vault_json_field(created, "VAULT_SIZE"), std::string("\"512M\""));
+    ASSERT_EQ(vault_json_field(created, "PASSPHRASE_TYPE"),
+              std::string("\"HWID_V2\""));
+    ASSERT_EQ(vault_json_field(created, "LEGACY_KEYSLOT_REMOVED"),
+              std::string("true"));
+    /* the passphrase went to cryptsetup resize on stdin */
+    ASSERT_EQ(std::string(mock_get_last_popen_input()),
+              std::string("resize-pass"));
+
+    configFile = savedCfg;
+    createdConfigFile = savedCreated;
+    remove(cfg);
+    remove(created);
+}
+
+void test_resizeVaultIfNeeded_unmount_fails_vault_stays_mounted() {
+    reset_mocks();
+    const char *cfg = "/tmp/test_rvin_cfg4.json";
+    const char *created = "/tmp/test_rvin_cre4.json";
+    write_vault_json(cfg, "/var/luks/stx/vault.img", "512M", false);
+    write_vault_json(created, "/var/luks/stx/vault.img", "256M", true);
+    const char *savedCfg = configFile, *savedCreated = createdConfigFile;
+    configFile = cfg;
+    createdConfigFile = created;
+    /* mount|grep ok, umount FAILS, then mountpoint -q = 0 (still mounted) */
+    set_env("MOCK_SYSTEM_SEQ", "0,256,0");
+    mock_reset_counts();
+
+    ASSERT_EQ(resizeVaultIfNeeded("pass"), VAULT_RESIZE_FAILED);
+    ASSERT_EQ(mock_get_system_count(), 3);
+    ASSERT_STR_CONTAINS(mock_get_last_system_cmd(), "mountpoint -q");
+    /* the size is NOT recorded, so the resize is tried again next start */
+    ASSERT_EQ(vault_json_field(created, "VAULT_SIZE"), std::string("\"256M\""));
+    ASSERT_EQ(vault_json_field(created, "LEGACY_KEYSLOT_REMOVED"),
+              std::string("true"));
+
+    unsetenv("MOCK_SYSTEM_SEQ");
+    configFile = savedCfg;
+    createdConfigFile = savedCreated;
+    remove(cfg);
+    remove(created);
+}
+
+void test_resizeVaultIfNeeded_failure_after_unmount_remounts() {
+    reset_mocks();
+    const char *cfg = "/tmp/test_rvin_cfg5.json";
+    const char *created = "/tmp/test_rvin_cre5.json";
+    write_vault_json(cfg, "/var/luks/stx/vault.img", "512M", false);
+    write_vault_json(created, "/var/luks/stx/vault.img", "256M", true);
+    const char *savedCfg = configFile, *savedCreated = createdConfigFile;
+    configFile = cfg;
+    createdConfigFile = created;
+    /* mount|grep ok, umount ok, truncate FAILS, mountpoint -q = 32 (not
+       mounted), mount ok */
+    set_env("MOCK_SYSTEM_SEQ", "0,0,256,8192,0");
+    mock_reset_counts();
+
+    ASSERT_EQ(resizeVaultIfNeeded("pass"), VAULT_RESIZE_FAILED);
+    ASSERT_EQ(mock_get_system_count(), 5);
+    ASSERT_STR_CONTAINS(mock_get_last_system_cmd(),
+                        "/usr/bin/mount /dev/mapper/luks_vol /var/luks/stx/luks_fs");
+    ASSERT_EQ(vault_json_field(created, "VAULT_SIZE"), std::string("\"256M\""));
+
+    unsetenv("MOCK_SYSTEM_SEQ");
+    configFile = savedCfg;
+    createdConfigFile = savedCreated;
+    remove(cfg);
+    remove(created);
+}
+
+void test_resizeVaultIfNeeded_remount_failure_reports_unmounted() {
+    reset_mocks();
+    const char *cfg = "/tmp/test_rvin_cfg6.json";
+    const char *created = "/tmp/test_rvin_cre6.json";
+    write_vault_json(cfg, "/var/luks/stx/vault.img", "512M", false);
+    write_vault_json(created, "/var/luks/stx/vault.img", "256M", true);
+    const char *savedCfg = configFile, *savedCreated = createdConfigFile;
+    configFile = cfg;
+    createdConfigFile = created;
+    /* ... and the remount fails too: the vault is left unmounted, which
+       the caller must treat as fatal */
+    set_env("MOCK_SYSTEM_SEQ", "0,0,256,8192,256");
+    mock_reset_counts();
+
+    ASSERT_EQ(resizeVaultIfNeeded("pass"), VAULT_RESIZE_UNMOUNTED);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "Could not mount the vault again");
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_ERR);
+    ASSERT_EQ(vault_json_field(created, "VAULT_SIZE"), std::string("\"256M\""));
+
+    unsetenv("MOCK_SYSTEM_SEQ");
+    configFile = savedCfg;
+    createdConfigFile = savedCreated;
+    remove(cfg);
+    remove(created);
+}
+
+void test_resizeVaultIfNeeded_invalid_configured_size_no_resize() {
+    reset_mocks();
+    const char *cfg = "/tmp/test_rvin_cfg7.json";
+    const char *created = "/tmp/test_rvin_cre7.json";
+    /* no digit before the suffix: stoi("") used to throw out of the daemon */
+    write_vault_json(cfg, "/var/luks/stx/vault.img", "G", false);
+    write_vault_json(created, "/var/luks/stx/vault.img", "256M", true);
+    const char *savedCfg = configFile, *savedCreated = createdConfigFile;
+    configFile = cfg;
+    createdConfigFile = created;
+    mock_reset_counts();
+
+    ASSERT_EQ(resizeVaultIfNeeded("pass"), VAULT_RESIZE_OK);
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_EQ(vault_json_field(created, "VAULT_SIZE"), std::string("\"256M\""));
+
+    configFile = savedCfg;
+    createdConfigFile = savedCreated;
+    remove(cfg);
+    remove(created);
+}
+
+void test_resizeVaultIfNeeded_unreadable_config_is_not_an_error() {
+    reset_mocks();
+    const char *savedCfg = configFile, *savedCreated = createdConfigFile;
+    configFile = "/tmp/test_rvin_missing_cfg.json";
+    createdConfigFile = "/tmp/test_rvin_missing_created.json";
+    mock_reset_counts();
+
+    ASSERT_EQ(resizeVaultIfNeeded("pass"), VAULT_RESIZE_OK);
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "skipping the vault size check");
+
+    configFile = savedCfg;
+    createdConfigFile = savedCreated;
+}
+
+void test_readRecordedVaultSizeMB_cases() {
+    reset_mocks();
+    const char *created = "/tmp/test_rrv_created.json";
+    const char *savedCreated = createdConfigFile;
+    createdConfigFile = created;
+
+    write_vault_json(created, "/v.img", "768M", true);
+    ASSERT_EQ(readRecordedVaultSizeMB(), 768);
+    write_vault_json(created, "/v.img", "2G", true);
+    ASSERT_EQ(readRecordedVaultSizeMB(), 2048);
+    write_vault_json(created, "/v.img", "M", true);        /* bad number */
+    ASSERT_EQ(readRecordedVaultSizeMB(), 0);
+    write_vault_json(created, "/v.img", "3000000G", true); /* overflows */
+    ASSERT_EQ(readRecordedVaultSizeMB(), 0);
+    { std::ofstream f(created); f << "{ not json"; }
+    ASSERT_EQ(readRecordedVaultSizeMB(), 0);
+    { std::ofstream f(created); f << "{\"luksvolumes\": []}"; }
+    ASSERT_EQ(readRecordedVaultSizeMB(), 0);
+    remove(created);
+    ASSERT_EQ(readRecordedVaultSizeMB(), 0);
+
+    createdConfigFile = savedCreated;
+}
+
+void test_getVaultImageSizeMB_cases() {
+    const char *img = "/tmp/test_gvi.img";
+    make_sparse_file(img, (off_t)300 * 1024 * 1024 + 12345);
+    ASSERT_EQ(getVaultImageSizeMB(img), 300);
+    remove(img);
+    ASSERT_EQ(getVaultImageSizeMB(img), 0);
+    ASSERT_EQ(getVaultImageSizeMB("/tmp"), 0);
+}
+
+void test_initialVolCreate_existing_vault_keeps_recorded_size() {
+    reset_mocks();
+    const char *cfg = "/tmp/test_ivc_keep_cfg.json";
+    const char *created = "/tmp/test_ivc_keep_created.json";
+    const char *img = "/tmp/test_ivc_keep.img";
+    make_sparse_file(img, (off_t)512 * 1024 * 1024);
+    write_vault_json(cfg, img, "768M", false);
+    write_vault_json(created, img, "512M", true);
+    const char *savedCfg = configFile, *savedCreated = createdConfigFile;
+    configFile = cfg;
+    createdConfigFile = created;
+    /* defaultDir ok, vaultFile exists, mountPath exists */
+    set_env("MOCK_ACCESS_SEQ", "0,0,0");
+    /* cryptsetup status = 0 (open), mountpoint = 0 (mounted) */
+    set_env("MOCK_SYSTEM_SEQ", "0,0");
+
+    std::string pass = "testpass", vol;
+    ASSERT_EQ(initialVolCreate(pass, vol), 0);
+    /* wanted 768M but the vault is 512M: the record must say 512M */
+    ASSERT_EQ(vault_json_field(created, "VAULT_SIZE"), std::string("\"512M\""));
+
+    unsetenv("MOCK_ACCESS_SEQ");
+    unsetenv("MOCK_SYSTEM_SEQ");
+    configFile = savedCfg;
+    createdConfigFile = savedCreated;
+    remove(cfg);
+    remove(created);
+    remove(img);
+}
+
+void test_initialVolCreate_existing_vault_lost_record_uses_image_size() {
+    reset_mocks();
+    const char *cfg = "/tmp/test_ivc_lost_cfg.json";
+    const char *created = "/tmp/test_ivc_lost_created.json";
+    const char *img = "/tmp/test_ivc_lost.img";
+    make_sparse_file(img, (off_t)300 * 1024 * 1024);
+    write_vault_json(cfg, img, "768M", false);
+    remove(created);                       /* the record is gone */
+    const char *savedCfg = configFile, *savedCreated = createdConfigFile;
+    configFile = cfg;
+    createdConfigFile = created;
+    set_env("MOCK_ACCESS_SEQ", "0,0,0");
+    set_env("MOCK_SYSTEM_SEQ", "0,0");
+
+    std::string pass = "testpass", vol;
+    ASSERT_EQ(initialVolCreate(pass, vol), 0);
+    ASSERT_EQ(vault_json_field(created, "VAULT_SIZE"), std::string("\"300M\""));
+
+    unsetenv("MOCK_ACCESS_SEQ");
+    unsetenv("MOCK_SYSTEM_SEQ");
+    configFile = savedCfg;
+    createdConfigFile = savedCreated;
+    remove(cfg);
+    remove(created);
+    remove(img);
+}
+
+void test_initialVolCreate_existing_vault_nothing_known_uses_config_size() {
+    reset_mocks();
+    const char *cfg = "/tmp/test_ivc_none_cfg.json";
+    const char *created = "/tmp/test_ivc_none_created.json";
+    write_vault_json(cfg, "/tmp/test_ivc_none_no_such.img", "512M", false);
+    remove(created);
+    const char *savedCfg = configFile, *savedCreated = createdConfigFile;
+    configFile = cfg;
+    createdConfigFile = created;
+    set_env("MOCK_ACCESS_SEQ", "0,0,0");
+    set_env("MOCK_SYSTEM_SEQ", "0,0");
+
+    std::string pass = "testpass", vol;
+    ASSERT_EQ(initialVolCreate(pass, vol), 0);
+    ASSERT_EQ(vault_json_field(created, "VAULT_SIZE"), std::string("\"512M\""));
+
+    unsetenv("MOCK_ACCESS_SEQ");
+    unsetenv("MOCK_SYSTEM_SEQ");
+    configFile = savedCfg;
+    createdConfigFile = savedCreated;
+    remove(cfg);
+    remove(created);
+}
+
 int main() {
     std::cout << "=== luks-fs-mgr.cpp Unit Tests ===" << std::endl;
 
@@ -2439,6 +2824,9 @@ int main() {
     RUN_TEST(test_checkVaultSize_no_suffix);
     RUN_TEST(test_checkVaultSize_exact_minimum);
     RUN_TEST(test_checkVaultSize_large_gigabytes);
+    RUN_TEST(test_checkVaultSize_no_digit_does_not_throw);
+    RUN_TEST(test_checkVaultSize_number_too_large_does_not_throw);
+    RUN_TEST(test_checkVaultSize_gigabytes_overflow);
 
     std::cout << "\n[isMountPathValid]" << std::endl;
     RUN_TEST(test_isMountPathValid_valid);
@@ -2495,6 +2883,21 @@ int main() {
     RUN_TEST(test_removeLegacyKeyslot_passphrase_via_stdin);
     RUN_TEST(test_removeLegacyKeyslot_exit_codes);
     RUN_TEST(test_no_echo_pipe_left_in_cryptsetup_commands);
+
+    std::cout << "\n[vault resize fixes]" << std::endl;
+    RUN_TEST(test_resizeVaultIfNeeded_not_needed);
+    RUN_TEST(test_resizeVaultIfNeeded_smaller_config_does_nothing);
+    RUN_TEST(test_resizeVaultIfNeeded_grows_and_keeps_other_fields);
+    RUN_TEST(test_resizeVaultIfNeeded_unmount_fails_vault_stays_mounted);
+    RUN_TEST(test_resizeVaultIfNeeded_failure_after_unmount_remounts);
+    RUN_TEST(test_resizeVaultIfNeeded_remount_failure_reports_unmounted);
+    RUN_TEST(test_resizeVaultIfNeeded_invalid_configured_size_no_resize);
+    RUN_TEST(test_resizeVaultIfNeeded_unreadable_config_is_not_an_error);
+    RUN_TEST(test_readRecordedVaultSizeMB_cases);
+    RUN_TEST(test_getVaultImageSizeMB_cases);
+    RUN_TEST(test_initialVolCreate_existing_vault_keeps_recorded_size);
+    RUN_TEST(test_initialVolCreate_existing_vault_lost_record_uses_image_size);
+    RUN_TEST(test_initialVolCreate_existing_vault_nothing_known_uses_config_size);
 
     std::cout << "\n[createFilesystem]" << std::endl;
     RUN_TEST(test_createFilesystem_success);

@@ -13,7 +13,9 @@ SendSIGKILL=no
 
 # syscall filtering
 SystemCallFilter=@system-service
-SystemCallFilter=umount
+# umount(8) calls umount2(2); x86-64 has no umount(2), so naming umount here
+# allowed nothing and unmounting the vault failed with EPERM
+SystemCallFilter=umount2
 SystemCallFilter=fsopen fsconfig fsmount move_mount
 SystemCallErrorNumber=EPERM
 
