@@ -26,6 +26,31 @@ for tool in g++ gcov lcov genhtml; do
     fi
 done
 
+# ── Optional test-only dependencies ──
+# RapidCheck (property tests) and swtpm (integration tests) are installed
+# by playbooks/install-cpp-deps.yaml where the distribution packages them
+# (trixie). The tests that need them are skipped when they are missing.
+
+HAVE_RAPIDCHECK=0
+if printf '#include <rapidcheck.h>\nint main() { return 0; }\n' | \
+        g++ -std=c++14 -x c++ - -lrapidcheck -o "$BUILD_DIR/rc_probe" \
+        >/dev/null 2>&1; then
+    HAVE_RAPIDCHECK=1
+fi
+rm -f "$BUILD_DIR/rc_probe"
+
+HAVE_SWTPM=0
+if command -v swtpm &>/dev/null && command -v swtpm_setup &>/dev/null; then
+    HAVE_SWTPM=1
+fi
+
+{
+    echo "RapidCheck available: $([ $HAVE_RAPIDCHECK = 1 ] && echo yes || \
+        echo 'no, property tests skipped')"
+    echo "swtpm available: $([ $HAVE_SWTPM = 1 ] && echo yes || \
+        echo 'no, integration tests skipped')"
+} | tee "$OUT_DIR/coverage_c_test_deps.txt"
+
 # ── PassphraseGenerator tests (existing) ──
 
 g++ -std=c++14 --coverage -fprofile-arcs -ftest-coverage \

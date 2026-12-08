@@ -12,3 +12,20 @@
           - pkg-config
         state: present
         update_cache: true
+
+    # Test-only dependencies of the luks-fs-mgr TPM tests: RapidCheck for
+    # the property tests, and the swtpm software TPM with tpm2-tools and
+    # tpm2-abrmd for the integration tests. Debian packages them from
+    # trixie on; bullseye has none of them, so the tests that need them
+    # are skipped there.
+    - name: Install luks-fs-mgr TPM test dependencies
+      apt:
+        name:
+          - librapidcheck-dev
+          - libtpms0
+          - swtpm
+          - swtpm-tools
+          - tpm2-abrmd
+          - tpm2-tools
+        state: present
+      when: ansible_distribution_release == 'trixie'
