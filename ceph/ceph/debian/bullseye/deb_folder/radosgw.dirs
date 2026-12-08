@@ -1,4 +1,0 @@
-var/lib/ceph/radosgw
-
-# %if %{with stx}
-var/log/radosgw
