@@ -6,6 +6,8 @@
 #
 # Build and run C++ tests with coverage using gcov/lcov
 set -e
+# A failing test binary must fail the script, also when piped to tee.
+set -o pipefail
 
 PROJ_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SRC_DIR="$PROJ_ROOT/filesystem/luks/src/encryption"
@@ -73,6 +75,25 @@ g++ -std=c++14 --coverage -fprofile-arcs -ftest-coverage \
 echo "=== Running TPM utility tests ==="
 cd "$BUILD_DIR"
 ./test_tpm_utils 2>&1 | tee -a "$OUT_DIR/coverage_c_test_results.txt"
+
+# ── TPM property tests (RapidCheck) ──
+
+if [ "${HAVE_RAPIDCHECK:-0}" = 1 ]; then
+    echo "=== Building TPM property tests ==="
+    g++ -std=c++14 --coverage -fprofile-arcs -ftest-coverage \
+        -I"$SRC_DIR" \
+        -o "$BUILD_DIR/test_tpm_properties" \
+        "$TEST_DIR/test_tpm_properties.cpp" \
+        "$SRC_DIR/PassphraseGenerator.cpp" \
+        "$BUILD_DIR/mock_system.o" -lrapidcheck 2>&1
+
+    echo "=== Running TPM property tests ==="
+    cd "$BUILD_DIR"
+    ./test_tpm_properties 2>&1 | tee -a "$OUT_DIR/coverage_c_test_results.txt"
+else
+    echo "=== Skipping TPM property tests: RapidCheck not available ===" | \
+        tee -a "$OUT_DIR/coverage_c_test_results.txt"
+fi
 
 echo "=== Building luks-fs-mgr tests ==="
 # Compile luks-fs-mgr.cpp as object with main renamed

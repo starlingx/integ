@@ -285,10 +285,8 @@ int checkVaultSize(const char *vaultSize, bool *valid) {
             // Gigabytes
             size *= 1024;
         } else {
-            string log_message = "Invalid vault file size provided: " +
-                                  string(vaultSize) +
-                          ".Using default size for vault file creation.";
-            log(log_message, LOG_INFO);
+            log("Invalid vault file size provided: " + string(vaultSize) +
+                ". Using default size for vault file creation.", LOG_WARNING);
             // Set to the default size
             size = 256;
         }
