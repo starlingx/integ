@@ -150,6 +150,15 @@ void test_checkVaultSize_default_on_invalid_suffix() {
     ASSERT_EQ(checkVaultSize("500X"), 256);
 }
 
+void test_checkVaultSize_invalid_suffix_logged_as_warning() {
+    mock_reset_counts();
+    ASSERT_EQ(checkVaultSize("12X"), 256);
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_WARNING);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(),
+                        "Invalid vault file size provided: 12X. Using default"
+                        " size for vault file creation.");
+}
+
 void test_checkVaultSize_below_minimum() {
     ASSERT_EQ(checkVaultSize("100M"), 256);
 }
@@ -2820,6 +2829,7 @@ int main() {
     RUN_TEST(test_checkVaultSize_megabytes);
     RUN_TEST(test_checkVaultSize_gigabytes);
     RUN_TEST(test_checkVaultSize_default_on_invalid_suffix);
+    RUN_TEST(test_checkVaultSize_invalid_suffix_logged_as_warning);
     RUN_TEST(test_checkVaultSize_below_minimum);
     RUN_TEST(test_checkVaultSize_no_suffix);
     RUN_TEST(test_checkVaultSize_exact_minimum);

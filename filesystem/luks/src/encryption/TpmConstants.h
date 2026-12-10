@@ -27,6 +27,18 @@ static const int TPM_PASSPHRASE_SIZE = 32;
 // NV index allocation size in bytes
 static const int TPM_NV_SIZE = 32;
 
+// NV index attributes luks-fs-mgr defines: TPMA_NV_OWNERWRITE (bit 1) and
+// TPMA_NV_OWNERREAD (bit 17), an ordinary index. The TPM sets
+// TPMA_NV_WRITTEN (bit 29) after the first write; it is ignored when
+// deciding whether an existing index is ours.
+static const uint32_t TPM_NV_ATTRIBUTES = 0x00020002;
+static const uint32_t TPM_NV_ATTR_WRITTEN = 0x20000000;
+static const char* const TPM_NV_ATTRIBUTES_STR = "ownerread|ownerwrite";
+
+// TPM2 response code tpm2_nvreadpublic gets when the NV index is not
+// defined: TPM_RC_HANDLE (0x08B) for the first handle (TPM_RC_H + TPM_RC_1).
+static const uint32_t TPM_RC_HANDLE_1 = 0x18B;
+
 // Timeouts and retries
 static const int TPM_DETECT_TIMEOUT_SECS = 10;
 static const int TPM_OP_TIMEOUT_SECS = 5;

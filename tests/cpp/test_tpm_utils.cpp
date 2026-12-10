@@ -6,8 +6,8 @@
 /*
  * Unit tests for the TPM passphrase building blocks in
  * PassphraseGenerator.cpp: clearSensitiveString(), cryptsetupWithPassphrase(),
- * generateHwidPassphrase(), readRandomBytes(), readOwnerAuthFromFile() and
- * TPMPassphraseGenerator::detectTPM().
+ * generateHwidPassphrase(), readRandomBytes(), readOwnerAuthFromFile(),
+ * TPMPassphraseGenerator::detectTPM() and the TPM NV index operations.
  *
  * Linked directly with mock_system.o, which replaces system(), popen() and
  * pclose() so no real command runs. See mock_system.cpp for the env vars.
@@ -498,6 +498,441 @@ void test_detect_tpm_long_output_is_truncated_in_log() {
     ASSERT_TRUE(strlen(mock_get_last_syslog_msg()) < 400);
 }
 
+/* ── TPM NV index operations ── */
+
+class TPMPassphraseGeneratorTestAccess {
+ public:
+    static bool define(TPMPassphraseGenerator &g) { return g.defineNVIndex(); }
+    static bool write(TPMPassphraseGenerator &g, const std::string &d) {
+        return g.writeNVIndex(d);
+    }
+    static bool read(TPMPassphraseGenerator &g, std::string &d) {
+        return g.readNVIndex(d);
+    }
+    static bool run(TPMPassphraseGenerator &g, const std::string &cmd,
+                    std::string &out, int t) {
+        return g.runTpmCmd(cmd, out, t);
+    }
+    static const std::string &lastError(TPMPassphraseGenerator &g) {
+        return g.lastTpmError_;
+    }
+};
+typedef TPMPassphraseGeneratorTestAccess NV;
+
+static const char *NV_PUBLIC_OURS =
+    "0x1800001:\n"
+    "  name: 000b0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab\n"
+    "  hash algorithm:\n"
+    "    friendly: sha256\n"
+    "    value: 0xB\n"
+    "  attributes:\n"
+    "    friendly: ownerwrite|ownerread\n"
+    "    value: 0x20002\n"
+    "  size: 32\n";
+
+static std::string nv_public(const char *attrValue, const char *size) {
+    return std::string("0x1800001:\n  name: 000b00\n  hash algorithm:\n"
+                       "    friendly: sha256\n    value: 0xB\n"
+                       "  attributes:\n    friendly: x\n    value: ") +
+           attrValue + "\n  size: " + size + "\n";
+}
+
+static const char *ERR_BAD_AUTH =
+    "ERROR: Esys_NV_Read(0x9A2) - tpm:session(1):authorization failure "
+    "without DA implications\nERROR: Unable to run tpm2_nvread\n";
+
+void test_run_tpm_cmd_adds_timeout_and_stderr() {
+    reset_env();
+    setenv("MOCK_POPEN_DATA", "out\n", 1);
+    setenv("MOCK_PCLOSE_RC", "0", 1);
+    TPMPassphraseGenerator g;
+    std::string out;
+    ASSERT_TRUE(NV::run(g, "tpm2_x a b", out, 7));
+    ASSERT_EQ(std::string(mock_get_last_popen_cmd()),
+              std::string("timeout 7s tpm2_x a b 2>&1"));
+    ASSERT_EQ(out, std::string("out\n"));
+    ASSERT_TRUE(NV::lastError(g).empty());
+}
+
+void test_run_tpm_cmd_failure_clears_output() {
+    reset_env();
+    setenv("MOCK_POPEN_DATA", ERR_BAD_AUTH, 1);
+    setenv("MOCK_PCLOSE_RC", "256", 1);
+    TPMPassphraseGenerator g;
+    std::string out = "stale";
+    ASSERT_FALSE(NV::run(g, "tpm2_nvread 0x01800001", out, 5));
+    ASSERT_TRUE(out.empty());
+    ASSERT_STR_CONTAINS(NV::lastError(g).c_str(), "tpm2_nvread exit code 1");
+    ASSERT_STR_CONTAINS(NV::lastError(g).c_str(), "Esys_NV_Read(0x9A2)");
+    /* only the first ERROR line is kept */
+    ASSERT_STR_NOT_CONTAINS(NV::lastError(g).c_str(), "Unable to run");
+}
+
+void test_run_tpm_cmd_prefers_tool_error_line() {
+    /* real tpm2-tools 5.x output for a wrong owner auth (XR11, Nuvoton) */
+    reset_env();
+    setenv("MOCK_POPEN_DATA",
+           "WARNING:esys:src/tss2-esys/api/Esys_NV_Read.c:311:"
+           "Esys_NV_Read_Finish() Received TPM Error\n"
+           "ERROR:esys:src/tss2-esys/api/Esys_NV_Read.c:114:Esys_NV_Read() "
+           "Esys Finish ErrorCode (0x000009a2)\n"
+           "ERROR: Esys_NV_Read(0x9A2) - tpm:session(1):authorization "
+           "failure without DA implications\n"
+           "ERROR: Unable to run tpm2_nvread\n", 1);
+    setenv("MOCK_PCLOSE_RC", "256", 1);
+    TPMPassphraseGenerator g;
+    std::string out;
+    ASSERT_FALSE(NV::run(g, "tpm2_nvread x", out, 5));
+    ASSERT_STR_CONTAINS(NV::lastError(g).c_str(),
+                        ": ERROR: Esys_NV_Read(0x9A2) - tpm:session(1)");
+    ASSERT_STR_NOT_CONTAINS(NV::lastError(g).c_str(), "esys:src");
+}
+
+void test_run_tpm_cmd_timeout_and_missing_tool() {
+    reset_env();
+    setenv("MOCK_POPEN_DATA", "\n", 1);
+    setenv("MOCK_PCLOSE_SEQ", "31744,32512", 1);     /* exit 124, 127 */
+    TPMPassphraseGenerator g;
+    std::string out;
+    ASSERT_FALSE(NV::run(g, "tpm2_nvread x", out, 5));
+    ASSERT_STR_CONTAINS(NV::lastError(g).c_str(), "timed out after 5 seconds");
+    ASSERT_FALSE(NV::run(g, "tpm2_nvread x", out, 5));
+    ASSERT_STR_CONTAINS(NV::lastError(g).c_str(), "tpm2_nvread is not installed");
+}
+
+void test_run_tpm_cmd_popen_fails_and_signal() {
+    reset_env();
+    setenv("MOCK_POPEN_NULL", "1", 1);
+    TPMPassphraseGenerator g;
+    std::string out;
+    ASSERT_FALSE(NV::run(g, "tpm2_nvread x", out, 5));
+    ASSERT_STR_CONTAINS(NV::lastError(g).c_str(), "could not run tpm2_nvread");
+    reset_env();
+    setenv("MOCK_POPEN_DATA", "\n", 1);
+    setenv("MOCK_PCLOSE_RC", "9", 1);
+    ASSERT_FALSE(NV::run(g, "tpm2_nvread x", out, 5));
+    ASSERT_STR_CONTAINS(NV::lastError(g).c_str(), "ended abnormally");
+}
+
+void test_run_tpm_cmd_error_line_sanitized_and_truncated() {
+    reset_env();
+    std::string data = "ERROR: \x01\x7f" + std::string(400, 'q') + "\n";
+    setenv("MOCK_POPEN_DATA", data.c_str(), 1);
+    setenv("MOCK_PCLOSE_RC", "256", 1);
+    TPMPassphraseGenerator g;
+    std::string out;
+    ASSERT_FALSE(NV::run(g, "tpm2_nvread x", out, 5));
+    const std::string &e = NV::lastError(g);
+    ASSERT_STR_CONTAINS(e.c_str(), "ERROR: ??");
+    ASSERT_TRUE(e.size() < 220);
+    bool printable = true;
+    for (size_t i = 0; i < e.size(); ++i)
+        if (static_cast<unsigned char>(e[i]) < 0x20 ||
+            static_cast<unsigned char>(e[i]) > 0x7e)
+            printable = false;
+    ASSERT_TRUE(printable);
+}
+
+/* What tpm2_nvreadpublic prints on XR11 when the index is not defined:
+ * TSS library lines first, then the tool's own line. */
+static const char *ERR_NV_UNDEFINED =
+    "WARNING:esys:src/tss2-esys/api/Esys_TR_FromTPMPublic.c:323:"
+    "Esys_TR_FromTPMPublic_Finish() Error = 0x18b\n"
+    "ERROR:esys:src/tss2-esys/api/Esys_TR_FromTPMPublic.c:177:"
+    "Esys_TR_FromTPMPublic() Error = 0x18b\n"
+    "ERROR: Esys_TR_FromTPMPublic(0x18B) - tpm:handle(1):the handle is not "
+    "correct for the use\n"
+    "ERROR: Unable to run tpm2_nvreadpublic\n";
+
+static NvIndexState check_nv(const char *data, const char *rc) {
+    reset_env();
+    setenv("MOCK_POPEN_DATA", data, 1);
+    setenv("MOCK_PCLOSE_RC", rc, 1);
+    TPMPassphraseGenerator g;
+    return g.checkNVIndex();
+}
+
+void test_nv_check_ours() {
+    ASSERT_TRUE(check_nv(NV_PUBLIC_OURS, "0") == NvIndexState::Ours);
+    ASSERT_EQ(std::string(mock_get_last_popen_cmd()),
+              std::string("timeout 5s tpm2_nvreadpublic 0x01800001 "
+                          "-T tabrmd: 2>&1"));
+    /* the public area needs no owner auth */
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_popen_cmd(), "-P");
+}
+
+void test_nv_check_ours_ignores_written_bit() {
+    std::string pub = nv_public("0x20020002", "32");
+    ASSERT_TRUE(check_nv(pub.c_str(), "0") == NvIndexState::Ours);
+}
+
+void test_nv_check_absent_only_on_0x18B() {
+    ASSERT_TRUE(check_nv(ERR_NV_UNDEFINED, "256") == NvIndexState::Absent);
+    ASSERT_EQ(mock_get_last_syslog_priority(), 6);            /* LOG_INFO */
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "is not defined");
+    /* older tpm2-tools name the NV command itself */
+    ASSERT_TRUE(check_nv("ERROR: Esys_NV_ReadPublic(0x18B) - tpm:handle(1):"
+                         "the handle is not correct for the use\n", "256") ==
+                NvIndexState::Absent);
+}
+
+void test_nv_check_unknown_when_tpm_not_asked() {
+    /* timeout, tool missing, killed: the TPM never answered */
+    const char *rcs[] = { "31744", "32512", "9" };    /* 124, 127, signal */
+    for (size_t i = 0; i < sizeof(rcs) / sizeof(rcs[0]); ++i) {
+        /* even if the output happens to hold the 0x18B line */
+        ASSERT_TRUE(check_nv(ERR_NV_UNDEFINED, rcs[i]) ==
+                    NvIndexState::Unknown);
+        ASSERT_EQ(mock_get_last_syslog_priority(), 4);     /* LOG_WARNING */
+        ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "Could not read");
+    }
+    ASSERT_TRUE(check_nv("\n", "31744") == NvIndexState::Unknown);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "timed out after 5");
+
+    reset_env();
+    setenv("MOCK_POPEN_NULL", "1", 1);
+    TPMPassphraseGenerator g;
+    ASSERT_TRUE(g.checkNVIndex() == NvIndexState::Unknown);
+}
+
+void test_nv_check_unknown_when_resource_manager_down() {
+    /* tpm2-abrmd not running: the TCTI fails before any TPM command */
+    ASSERT_TRUE(check_nv(
+        "ERROR:tcti:src/tss2-tcti/tcti-tabrmd.c:... Failed to connect to "
+        "tabrmd\nERROR: Could not load tcti, got: \"tabrmd:\"\n", "256") ==
+        NvIndexState::Unknown);
+    ASSERT_EQ(mock_get_last_syslog_priority(), 4);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "Failed to connect");
+}
+
+void test_nv_check_unknown_on_other_response_codes() {
+    const char *errs[] = {
+        "ERROR: Esys_TR_FromTPMPublic(0x98E) - tpm:session(1):x\n",
+        "ERROR: Esys_TR_FromTPMPublic(0x28B) - tpm:handle(2):x\n",
+        "ERROR: Esys_TR_FromTPMPublic(0x18B0) - x\n",
+        "ERROR: Esys_TR_FromTPMPublic(0x18Bz) - x\n",
+        "ERROR: Esys_TR_FromTPMPublic(18B) - x\n",
+        "ERROR: Esys_TR_FromTPMPublic(0x) - x\n",
+        "ERROR: Esys_TR_FromTPMPublic - x\n(0x18B)\n",
+        "ERROR:esys:x Error = 0x18b\n",
+        "nothing useful\n",
+    };
+    for (size_t i = 0; i < sizeof(errs) / sizeof(errs[0]); ++i) {
+        ASSERT_TRUE(check_nv(errs[i], "256") == NvIndexState::Unknown);
+        ASSERT_EQ(mock_get_last_syslog_priority(), 4);
+    }
+}
+
+void test_nv_check_response_code_not_kept_between_calls() {
+    reset_env();
+    setenv("MOCK_POPEN_DATA", ERR_NV_UNDEFINED, 1);
+    setenv("MOCK_PCLOSE_RC", "256", 1);
+    TPMPassphraseGenerator g;
+    ASSERT_TRUE(g.checkNVIndex() == NvIndexState::Absent);
+    setenv("MOCK_POPEN_DATA", "\n", 1);
+    setenv("MOCK_PCLOSE_RC", "31744", 1);
+    ASSERT_TRUE(g.checkNVIndex() == NvIndexState::Unknown);
+    setenv("MOCK_PCLOSE_RC", "0", 1);
+    setenv("MOCK_POPEN_DATA", NV_PUBLIC_OURS, 1);
+    ASSERT_TRUE(g.checkNVIndex() == NvIndexState::Ours);
+}
+
+void test_nv_check_foreign_wrong_size() {
+    std::string pub = nv_public("0x20002", "64");
+    ASSERT_TRUE(check_nv(pub.c_str(), "0") == NvIndexState::Foreign);
+    ASSERT_EQ(mock_get_last_syslog_priority(), 3);            /* LOG_ERR */
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "size 64");
+}
+
+void test_nv_check_foreign_wrong_attributes() {
+    const char *others[] = {
+        "0x40004",       /* authwrite|authread */
+        "0x20000",       /* ownerread only */
+        "0x2",           /* ownerwrite only */
+        "0x20402",       /* ownerread|ownerwrite|policy_delete */
+        "0x2020002",     /* ownerread|ownerwrite|no_da */
+        "0x20012",       /* counter index type */
+        "0x30020002",    /* written|readlocked */
+    };
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); ++i) {
+        std::string pub = nv_public(others[i], "32");
+        ASSERT_TRUE(check_nv(pub.c_str(), "0") == NvIndexState::Foreign);
+        ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "in use by something");
+    }
+}
+
+void test_nv_check_unparseable_is_unknown() {
+    const char *bad[] = {
+        "0x1800001:\n  size: 32\n",                       /* no attributes */
+        "0x1800001:\n  attributes:\n    value: 0x20002\n", /* no size */
+        "garbage\n",
+        "0x1800001:\n  attributes:\n    value: zz\n  size: 32\n",
+        /* "value:" under "hash algorithm" is not the attributes */
+        "0x1800001:\n  hash algorithm:\n    friendly: sha256\n"
+        "    value: 0x20002\n  size: 32\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        ASSERT_TRUE(check_nv(bad[i], "0") == NvIndexState::Unknown);
+        ASSERT_EQ(mock_get_last_syslog_priority(), 3);
+        ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(),
+                            "could not be read");
+    }
+}
+
+void test_nv_define_command() {
+    reset_env();
+    setenv("MOCK_POPEN_DATA", "nv-index: 0x1800001\n", 1);
+    setenv("MOCK_PCLOSE_RC", "0", 1);
+    TPMPassphraseGenerator g;
+    ASSERT_TRUE(NV::define(g));
+    ASSERT_EQ(std::string(mock_get_last_popen_cmd()),
+              std::string("timeout 5s tpm2_nvdefine 0x01800001 -C o "
+                          "-P file:/etc/platform/.tpm_owner_auth -s 32 "
+                          "-a \"ownerread|ownerwrite\" -T tabrmd: 2>&1"));
+    ASSERT_EQ(mock_get_last_syslog_priority(), 6);
+}
+
+void test_nv_define_failure_logs_code() {
+    reset_env();
+    setenv("MOCK_POPEN_DATA",
+           "ERROR: Esys_NV_DefineSpace(0x14C) - tpm:error(2.0): NV Index "
+           "or persistent object already defined\n", 1);
+    setenv("MOCK_PCLOSE_RC", "256", 1);
+    TPMPassphraseGenerator g;
+    ASSERT_FALSE(NV::define(g));
+    ASSERT_EQ(mock_get_last_syslog_priority(), 4);            /* LOG_WARNING */
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "0x14C");
+}
+
+void test_nv_write_data_on_stdin() {
+    reset_env();
+    setenv("MOCK_SYSTEM_RC", "0", 1);
+    TPMPassphraseGenerator g;
+    std::string data(32, 'S');
+    ASSERT_TRUE(NV::write(g, data));
+    ASSERT_EQ(mock_get_system_count(), 1);
+    ASSERT_EQ(std::string(mock_get_last_system_cmd()),
+              std::string("timeout 5s tpm2_nvwrite 0x01800001 -C o "
+                          "-P file:/etc/platform/.tpm_owner_auth -i - "
+                          "-T tabrmd: >/dev/null 2>&1"));
+    ASSERT_EQ(mock_get_last_popen_input_len(), (size_t)32);
+    ASSERT_EQ(std::string(mock_get_last_popen_input()), data);
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_system_cmd(), "SSSS");
+    ASSERT_EQ(mock_get_popen_count(), 0);          /* no read-mode popen */
+}
+
+void test_nv_write_refuses_wrong_size() {
+    TPMPassphraseGenerator g;
+    const size_t sizes[] = {0, 31, 33, 64};
+    for (size_t i = 0; i < 4; ++i) {
+        reset_env();
+        ASSERT_FALSE(NV::write(g, std::string(sizes[i], 'S')));
+        ASSERT_EQ(mock_get_system_count(), 0);
+        ASSERT_EQ(mock_get_last_syslog_priority(), 3);
+    }
+}
+
+void test_nv_write_failure_and_timeout() {
+    reset_env();
+    setenv("MOCK_SYSTEM_SEQ", "256,31744", 1);
+    TPMPassphraseGenerator g;
+    std::string data(32, 'S');
+    ASSERT_FALSE(NV::write(g, data));
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "tpm2_nvwrite exit code 1");
+    ASSERT_FALSE(NV::write(g, data));
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "timed out after 5");
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_syslog_msg(), "SSSS");
+}
+
+void test_nv_write_popen_fails() {
+    reset_env();
+    setenv("MOCK_POPEN_W_NULL", "1", 1);
+    TPMPassphraseGenerator g;
+    ASSERT_FALSE(NV::write(g, std::string(32, 'S')));
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "could not run tpm2_nvwrite");
+}
+
+void test_nv_write_restores_sigpipe_handler() {
+    reset_env();
+    struct sigaction before;
+    sigaction(SIGPIPE, NULL, &before);
+    TPMPassphraseGenerator g;
+    NV::write(g, std::string(32, 'S'));
+    struct sigaction after;
+    sigaction(SIGPIPE, NULL, &after);
+    ASSERT_TRUE(before.sa_handler == after.sa_handler);
+}
+
+void test_nv_read_returns_raw_bytes() {
+    reset_env();
+    std::string secret = "0123456789abcdefghijklmnopqrstuv";   /* 32 bytes */
+    setenv("MOCK_POPEN_DATA", secret.c_str(), 1);
+    setenv("MOCK_PCLOSE_RC", "0", 1);
+    TPMPassphraseGenerator g;
+    std::string data;
+    ASSERT_TRUE(NV::read(g, data));
+    ASSERT_EQ(data, secret);
+    ASSERT_EQ(std::string(mock_get_last_popen_cmd()),
+              std::string("timeout 5s tpm2_nvread 0x01800001 -C o "
+                          "-P file:/etc/platform/.tpm_owner_auth -s 32 "
+                          "-T tabrmd: 2>&1"));
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_syslog_msg(), "0123456789");
+}
+
+void test_nv_read_wrong_size_fails_without_logging_bytes() {
+    const char *outs[] = {
+        "0123456789abcdefghijklmnopqrstu",                  /* 31 */
+        "0123456789abcdefghijklmnopqrstuvw",                /* 33 */
+        "WARNING: x\n0123456789abcdefghijklmnopqrstuv",     /* warning mixed in */
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        reset_env();
+        setenv("MOCK_POPEN_DATA", outs[i], 1);
+        setenv("MOCK_PCLOSE_RC", "0", 1);
+        TPMPassphraseGenerator g;
+        std::string data = "stale";
+        ASSERT_FALSE(NV::read(g, data));
+        ASSERT_TRUE(data.empty());
+        ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "bytes, expected 32");
+        ASSERT_STR_NOT_CONTAINS(mock_get_last_syslog_msg(), "0123456789");
+    }
+}
+
+void test_nv_read_auth_failure_logs_code() {
+    reset_env();
+    setenv("MOCK_POPEN_DATA", ERR_BAD_AUTH, 1);
+    setenv("MOCK_PCLOSE_RC", "256", 1);
+    TPMPassphraseGenerator g;
+    std::string data = "stale";
+    ASSERT_FALSE(NV::read(g, data));
+    ASSERT_TRUE(data.empty());
+    ASSERT_EQ(mock_get_last_syslog_priority(), 4);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "Esys_NV_Read(0x9A2)");
+}
+
+void test_nv_remove_command() {
+    reset_env();
+    setenv("MOCK_POPEN_DATA", "\n", 1);
+    setenv("MOCK_PCLOSE_RC", "0", 1);
+    TPMPassphraseGenerator g;
+    ASSERT_TRUE(g.removeNVIndex());
+    ASSERT_EQ(std::string(mock_get_last_popen_cmd()),
+              std::string("timeout 5s tpm2_nvundefine 0x01800001 -C o "
+                          "-P file:/etc/platform/.tpm_owner_auth "
+                          "-T tabrmd: 2>&1"));
+}
+
+void test_nv_remove_failure() {
+    reset_env();
+    setenv("MOCK_POPEN_DATA",
+           "ERROR: Esys_NV_UndefineSpace(0x9A2) - tpm:session(1):"
+           "authorization failure without DA implications\n", 1);
+    setenv("MOCK_PCLOSE_RC", "256", 1);
+    TPMPassphraseGenerator g;
+    ASSERT_FALSE(g.removeNVIndex());
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "0x9A2");
+}
+
 int main() {
     test_clear_zeroes_heap_buffer();
     test_clear_zeroes_short_string();
@@ -546,6 +981,35 @@ int main() {
     test_detect_tpm_popen_fails();
     test_detect_tpm_killed_by_signal();
     test_detect_tpm_long_output_is_truncated_in_log();
+
+    test_run_tpm_cmd_adds_timeout_and_stderr();
+    test_run_tpm_cmd_failure_clears_output();
+    test_run_tpm_cmd_prefers_tool_error_line();
+    test_run_tpm_cmd_timeout_and_missing_tool();
+    test_run_tpm_cmd_popen_fails_and_signal();
+    test_run_tpm_cmd_error_line_sanitized_and_truncated();
+    test_nv_check_ours();
+    test_nv_check_ours_ignores_written_bit();
+    test_nv_check_absent_only_on_0x18B();
+    test_nv_check_unknown_when_tpm_not_asked();
+    test_nv_check_unknown_when_resource_manager_down();
+    test_nv_check_unknown_on_other_response_codes();
+    test_nv_check_response_code_not_kept_between_calls();
+    test_nv_check_foreign_wrong_size();
+    test_nv_check_foreign_wrong_attributes();
+    test_nv_check_unparseable_is_unknown();
+    test_nv_define_command();
+    test_nv_define_failure_logs_code();
+    test_nv_write_data_on_stdin();
+    test_nv_write_refuses_wrong_size();
+    test_nv_write_failure_and_timeout();
+    test_nv_write_popen_fails();
+    test_nv_write_restores_sigpipe_handler();
+    test_nv_read_returns_raw_bytes();
+    test_nv_read_wrong_size_fails_without_logging_bytes();
+    test_nv_read_auth_failure_logs_code();
+    test_nv_remove_command();
+    test_nv_remove_failure();
 
     std::cout << "\n=== TPM utility test results ===" << std::endl;
     std::cout << "Tests run:    " << tests_run << std::endl;

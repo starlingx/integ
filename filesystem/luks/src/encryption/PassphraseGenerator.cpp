@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
@@ -299,14 +300,51 @@ void clearSensitiveString(string &s) {
 
 /* ***********************************************************************
  *
+ * Name       : writeToCommand
+ *
+ * Description: Starts cmd through popen() and writes input to its stdin,
+ *              so the input never appears on a command line. SIGPIPE is
+ *              ignored while writing, because the daemon must not die if
+ *              the command exits before reading all of its input.
+ *
+ * Returns    : false if the command could not be started. Otherwise
+ *              true, with status set to the pclose() status and wroteAll
+ *              telling whether all of input was written.
+ *
+ * ************************************************************************/
+static bool writeToCommand(const string &cmd, const string &input,
+                           int &status, bool &wroteAll) {
+    struct sigaction ignore;
+    struct sigaction previous;
+    memset(&ignore, 0, sizeof(ignore));
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    sigaction(SIGPIPE, &ignore, &previous);
+
+    bool started = false;
+    status = -1;
+    wroteAll = false;
+    FILE *pipeToChild = popen(cmd.c_str(), "w");
+    if (pipeToChild) {
+        started = true;
+        size_t written = fwrite(input.data(), 1, input.size(), pipeToChild);
+        wroteAll = (written == input.size());
+        status = pclose(pipeToChild);
+    }
+
+    sigaction(SIGPIPE, &previous, NULL);
+    return started;
+}
+
+/* ***********************************************************************
+ *
  * Name       : cryptsetupWithPassphrase
  *
  * Description: Runs "cryptsetup <subcommand> <args> --key-file=-" and
  *              writes the passphrase to its stdin. Unlike the previous
  *              echo-into-a-shell pattern, the passphrase is never part of
  *              any command line, so it cannot be read from the process
- *              list. SIGPIPE is ignored while writing, because the daemon
- *              must not die if cryptsetup exits before reading its input.
+ *              list.
  *
  * Returns    : cryptsetup exit code, or -1 if the command could not be
  *              started or ended abnormally.
@@ -319,31 +357,19 @@ int cryptsetupWithPassphrase(const string &subcommand, const string &args,
         cmd += " " + args;
     cmd += " --key-file=-";
 
-    struct sigaction ignore;
-    struct sigaction previous;
-    memset(&ignore, 0, sizeof(ignore));
-    ignore.sa_handler = SIG_IGN;
-    sigemptyset(&ignore.sa_mask);
-    sigaction(SIGPIPE, &ignore, &previous);
-
-    int rc = -1;
-    FILE *pipeToChild = popen(cmd.c_str(), "w");
-    if (pipeToChild) {
-        size_t written = fwrite(passphrase.data(), 1, passphrase.size(),
-                                pipeToChild);
-        if (written != passphrase.size())
-            logMsg(LOG_WARNING, "cryptsetup " + subcommand +
-                   ": could not write the full passphrase to cryptsetup");
-        int status = pclose(pipeToChild);
-        if (status != -1 && WIFEXITED(status))
-            rc = WEXITSTATUS(status);
-    } else {
+    int status;
+    bool wroteAll;
+    if (!writeToCommand(cmd, passphrase, status, wroteAll)) {
         logMsg(LOG_ERR, "cryptsetup " + subcommand +
                ": could not start the command");
+        return -1;
     }
-
-    sigaction(SIGPIPE, &previous, NULL);
-    return rc;
+    if (!wroteAll)
+        logMsg(LOG_WARNING, "cryptsetup " + subcommand +
+               ": could not write the full passphrase to cryptsetup");
+    if (status != -1 && WIFEXITED(status))
+        return WEXITSTATUS(status);
+    return -1;
 }
 
 /* ***********************************************************************
@@ -500,13 +526,181 @@ class SGXPassphraseGenerator : public PassphraseGenerator {
 
 /* ***********************************************************************
  *
+ * Name       : ownerAuthArgs
+ *
+ * Description: tpm2-tools arguments that authorize an NV command with the
+ *              owner hierarchy. The owner auth is read by the tool from
+ *              the shared platform file, so it never appears on a
+ *              command line.
+ *
+ * ************************************************************************/
+static string ownerAuthArgs() {
+    return string("-C o -P file:") + TPM_OWNER_AUTH_FILE;
+}
+
+/* ***********************************************************************
+ *
+ * Name       : tpmFailureReason
+ *
+ * Description: One-line reason for a failed tpm2 tool run: the exit
+ *              status (or the timeout) and the tool's
+ *              "ERROR: Esys_<Function>(0x...) - ..." line, which carries
+ *              the TPM2 response code. Only that line is kept, with
+ *              non-printable characters replaced, so no other output
+ *              reaches the log.
+ *
+ * ************************************************************************/
+static string tpmFailureReason(const string &tool, int status,
+                               int timeoutSecs, const string &output) {
+    string reason;
+    if (status != -1 && WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+        if (code == 124)
+            reason = tool + " timed out after " + to_string(timeoutSecs) +
+                     " seconds";
+        else if (code == 127)
+            reason = tool + " is not installed";
+        else
+            reason = tool + " exit code " + to_string(code);
+    } else {
+        reason = tool + " ended abnormally";
+    }
+
+    // Prefer the tool's own "ERROR: Esys_<Function>(0x...)" line. The
+    // TSS library prints "WARNING:esys:..." and "ERROR:esys:..." lines
+    // before it; fall back to the first ERROR line if the tool line is
+    // missing.
+    size_t start = output.find("ERROR: Esys_");
+    if (start == string::npos)
+        start = output.find("ERROR");
+    if (start != string::npos) {
+        size_t end = output.find('\n', start);
+        string line = output.substr(start, end == string::npos ?
+                                    string::npos : end - start);
+        if (line.size() > 160)
+            line.resize(160);
+        for (size_t i = 0; i < line.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(line[i]);
+            if (c < 0x20 || c > 0x7e)
+                line[i] = '?';
+        }
+        reason += ": " + line;
+    }
+    return reason;
+}
+
+/* ***********************************************************************
+ *
+ * Name       : tpmResponseCode
+ *
+ * Description: The TPM2 response code from the tool's
+ *              "ERROR: Esys_<Function>(0x...) - ..." line, for example
+ *              0x18B from
+ *              "ERROR: Esys_TR_FromTPMPublic(0x18B) - tpm:handle(1):...".
+ *
+ * Returns    : the response code, or 0 if there is no such line (the tool
+ *              timed out, is not installed, or failed before the TPM
+ *              answered).
+ *
+ * ************************************************************************/
+static uint32_t tpmResponseCode(const string &output) {
+    size_t start = output.find("ERROR: Esys_");
+    if (start == string::npos)
+        return 0;
+    size_t end = output.find('\n', start);
+    size_t open = output.find('(', start);
+    if (open == string::npos || (end != string::npos && open > end))
+        return 0;
+    const char *v = output.c_str() + open + 1;
+    if (strncmp(v, "0x", 2) != 0 && strncmp(v, "0X", 2) != 0)
+        return 0;
+    char *endp = NULL;
+    errno = 0;
+    unsigned long code = strtoul(v, &endp, 16);
+    if (errno != 0 || endp == v + 2 || *endp != ')' || code > 0xffffffffUL)
+        return 0;
+    return static_cast<uint32_t>(code);
+}
+
+/* ***********************************************************************
+ *
+ * Name       : parseNvPublic
+ *
+ * Description: Reads the size and the attribute value from the output of
+ *              "tpm2_nvreadpublic <index>", which looks like:
+ *                  0x1800001:
+ *                    name: 000b...
+ *                    ...
+ *                    attributes:
+ *                      friendly: ownerwrite|ownerread|written
+ *                      value: 0x20020002
+ *                    size: 32
+ *
+ * Returns    : true if both values were found.
+ *
+ * ************************************************************************/
+static bool parseNvPublic(const string &output, uint32_t &size,
+                          uint32_t &attributes) {
+    bool haveSize = false;
+    bool haveAttributes = false;
+    bool inAttributes = false;
+    size_t pos = 0;
+    while (pos < output.size()) {
+        size_t end = output.find('\n', pos);
+        if (end == string::npos)
+            end = output.size();
+        string line = output.substr(pos, end - pos);
+        pos = end + 1;
+
+        size_t first = line.find_first_not_of(" \t");
+        if (first == string::npos)
+            continue;
+        string text = line.substr(first);
+        while (!text.empty() &&
+               (text.back() == '\r' || text.back() == ' '))
+            text.pop_back();
+
+        if (text == "attributes:") {
+            inAttributes = true;
+        } else if (inAttributes && text.compare(0, 6, "value:") == 0) {
+            char *endp = NULL;
+            const char *v = text.c_str() + 6;
+            errno = 0;
+            unsigned long value = strtoul(v, &endp, 0);
+            if (errno == 0 && endp != v && value <= 0xffffffffUL) {
+                attributes = static_cast<uint32_t>(value);
+                haveAttributes = true;
+            }
+            inAttributes = false;
+        } else if (text.compare(0, 5, "size:") == 0) {
+            inAttributes = false;
+            char *endp = NULL;
+            const char *v = text.c_str() + 5;
+            errno = 0;
+            unsigned long value = strtoul(v, &endp, 10);
+            if (errno == 0 && endp != v && value <= 0xffffffffUL) {
+                size = static_cast<uint32_t>(value);
+                haveSize = true;
+            }
+        } else if (text.compare(0, 9, "friendly:") != 0) {
+            inAttributes = false;
+        }
+    }
+    return haveSize && haveAttributes;
+}
+
+/* ***********************************************************************
+ *
  * Name       : TPMPassphraseGenerator
  *
- * Description: TPM passphrase generator (stub). The class interface is
- *              declared in PassphraseGenerator.h. detectTPM() and
- *              generateRandomBytes() are implemented; the other TPM
- *              operations are still stubs that return false. Nothing in
- *              the daemon calls any of them yet.
+ * Description: TPM passphrase generator. The class interface is declared
+ *              in PassphraseGenerator.h. detectTPM(), generateRandomBytes()
+ *              and the NV index operations are implemented; the sealing
+ *              and unsealing flows are still stubs that return false.
+ *              Nothing in the daemon calls any of them yet.
+ *
+ *              Every NV command runs through tpm2-abrmd ("-T tabrmd:") and
+ *              is bounded by "timeout <TPM_OP_TIMEOUT_SECS>s".
  *
  * ************************************************************************/
 bool TPMPassphraseGenerator::generatePassphrase(string &shaPhrase) {
@@ -579,22 +773,97 @@ bool TPMPassphraseGenerator::sealPassphrase(const string &passphrase) {
 }
 
 bool TPMPassphraseGenerator::removeNVIndex() {
-    return false;
+    string cmd = string("tpm2_nvundefine ") + TPM_NV_INDEX_STR + " " +
+                 ownerAuthArgs() + " -T " + TPM_TCTI;
+    string output;
+    if (!runTpmCmd(cmd, output, TPM_OP_TIMEOUT_SECS)) {
+        logMsg(LOG_WARNING, string("Could not remove TPM NV index ") +
+               TPM_NV_INDEX_STR + ": " + lastTpmError_);
+        return false;
+    }
+    logMsg(LOG_INFO, string("Removed TPM NV index ") + TPM_NV_INDEX_STR);
+    return true;
 }
 
-bool TPMPassphraseGenerator::nvIndexExists() {
-    return false;
-}
+NvIndexState TPMPassphraseGenerator::checkNVIndex() {
+    // Reading the public area needs no authorization.
+    string cmd = string("tpm2_nvreadpublic ") + TPM_NV_INDEX_STR + " -T " +
+                 TPM_TCTI;
+    string output;
+    if (!runTpmCmd(cmd, output, TPM_OP_TIMEOUT_SECS)) {
+        // Only the TPM saying "no such handle" means the index is absent.
+        // A timeout, a missing tool or resource manager, or any other
+        // response code leaves the state unknown, so callers do not
+        // define or remove the index after a transient failure.
+        if (lastTpmRc_ == TPM_RC_HANDLE_1) {
+            logMsg(LOG_INFO, string("TPM NV index ") + TPM_NV_INDEX_STR +
+                   " is not defined");
+            return NvIndexState::Absent;
+        }
+        logMsg(LOG_WARNING, string("Could not read the public area of TPM "
+               "NV index ") + TPM_NV_INDEX_STR + ": " + lastTpmError_);
+        return NvIndexState::Unknown;
+    }
 
-bool TPMPassphraseGenerator::nvIndexOwnedByUs() {
-    return false;
+    uint32_t size = 0;
+    uint32_t attributes = 0;
+    if (!parseNvPublic(output, size, attributes)) {
+        logMsg(LOG_ERR, string("TPM NV index ") + TPM_NV_INDEX_STR +
+               " exists but its size and attributes could not be read");
+        return NvIndexState::Unknown;
+    }
+
+    char attrHex[16];
+    snprintf(attrHex, sizeof(attrHex), "0x%08x", attributes);
+    if (size != static_cast<uint32_t>(TPM_NV_SIZE) ||
+        (attributes & ~TPM_NV_ATTR_WRITTEN) != TPM_NV_ATTRIBUTES) {
+        logMsg(LOG_ERR, string("TPM NV index ") + TPM_NV_INDEX_STR +
+               " is in use by something else (size " + to_string(size) +
+               ", attributes " + attrHex + "); it is left untouched");
+        return NvIndexState::Foreign;
+    }
+    return NvIndexState::Ours;
 }
 
 bool TPMPassphraseGenerator::runTpmCmd(const string &cmd, string &result,
                                        int timeoutSecs) {
-    (void)cmd;
-    (void)timeoutSecs;
-    result = "";
+    // stdout and stderr are captured together: on failure the tool prints
+    // its "ERROR: Esys_<Function>(0x...)" line, which callers log. On
+    // success the tools used here print nothing on stderr.
+    result.clear();
+    lastTpmError_.clear();
+    lastTpmRc_ = 0;
+    string full = "timeout " + to_string(timeoutSecs) + "s " + cmd + " 2>&1";
+    string tool = cmd.substr(0, cmd.find(' '));
+
+    FILE *out = popen(full.c_str(), "r");
+    if (!out) {
+        lastTpmError_ = "could not run " + tool;
+        return false;
+    }
+    char buf[256];
+    size_t n;
+    // Reserve once so append() does not reallocate and leave copies of
+    // NV data in freed memory; the tools used here print far less.
+    result.reserve(4096);
+    while ((n = fread(buf, 1, sizeof(buf), out)) > 0)
+        result.append(buf, n);
+    int status = pclose(out);
+    // buf may hold NV data read by tpm2_nvread.
+    volatile char *vbuf = buf;
+    for (size_t i = 0; i < sizeof(buf); ++i)
+        vbuf[i] = 0;
+
+    if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        return true;
+
+    lastTpmError_ = tpmFailureReason(tool, status, timeoutSecs, result);
+    if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) != 124 &&
+        WEXITSTATUS(status) != 127)
+        lastTpmRc_ = tpmResponseCode(result);
+    // The output of a failed command is not passed on: it only holds the
+    // error text, which is now in lastTpmError_.
+    ::clearSensitiveString(result);
     return false;
 }
 
@@ -603,17 +872,81 @@ bool TPMPassphraseGenerator::generateRandomBytes(string &bytes, int count) {
 }
 
 bool TPMPassphraseGenerator::defineNVIndex() {
-    return false;
+    string cmd = string("tpm2_nvdefine ") + TPM_NV_INDEX_STR + " " +
+                 ownerAuthArgs() + " -s " + to_string(TPM_NV_SIZE) +
+                 " -a \"" + TPM_NV_ATTRIBUTES_STR + "\" -T " + TPM_TCTI;
+    string output;
+    if (!runTpmCmd(cmd, output, TPM_OP_TIMEOUT_SECS)) {
+        logMsg(LOG_WARNING, string("Could not define TPM NV index ") +
+               TPM_NV_INDEX_STR + ": " + lastTpmError_);
+        return false;
+    }
+    logMsg(LOG_INFO, string("Defined TPM NV index ") + TPM_NV_INDEX_STR);
+    return true;
 }
 
 bool TPMPassphraseGenerator::writeNVIndex(const string &data) {
-    (void)data;
-    return false;
+    lastTpmError_.clear();
+    lastTpmRc_ = 0;
+    if (data.size() != static_cast<size_t>(TPM_NV_SIZE)) {
+        lastTpmError_ = "data is " + to_string(data.size()) +
+                        " bytes, expected " + to_string(TPM_NV_SIZE);
+        logMsg(LOG_ERR, string("Not writing TPM NV index ") +
+               TPM_NV_INDEX_STR + ": " + lastTpmError_);
+        return false;
+    }
+
+    // The data goes to tpm2_nvwrite through stdin ("-i -"), never on a
+    // command line. The tool's output is discarded, so its error line is
+    // not available here; the exit status is.
+    string cmd = "timeout " + to_string(TPM_OP_TIMEOUT_SECS) +
+                 "s tpm2_nvwrite " + TPM_NV_INDEX_STR + " " +
+                 ownerAuthArgs() + " -i - -T " + TPM_TCTI +
+                 " >/dev/null 2>&1";
+
+    int status;
+    bool wroteAll;
+    bool ok = false;
+    if (!writeToCommand(cmd, data, status, wroteAll))
+        lastTpmError_ = "could not run tpm2_nvwrite";
+    else if (!wroteAll)
+        lastTpmError_ = "could not pass the data to tpm2_nvwrite";
+    else if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        ok = true;
+    else
+        lastTpmError_ = tpmFailureReason("tpm2_nvwrite", status,
+                                         TPM_OP_TIMEOUT_SECS, "");
+
+    if (!ok)
+        logMsg(LOG_WARNING, string("Could not write TPM NV index ") +
+               TPM_NV_INDEX_STR + ": " + lastTpmError_);
+    return ok;
 }
 
 bool TPMPassphraseGenerator::readNVIndex(string &data) {
-    data = "";
-    return false;
+    ::clearSensitiveString(data);
+    string cmd = string("tpm2_nvread ") + TPM_NV_INDEX_STR + " " +
+                 ownerAuthArgs() + " -s " + to_string(TPM_NV_SIZE) +
+                 " -T " + TPM_TCTI;
+    string output;
+    if (!runTpmCmd(cmd, output, TPM_OP_TIMEOUT_SECS)) {
+        logMsg(LOG_WARNING, string("Could not read TPM NV index ") +
+               TPM_NV_INDEX_STR + ": " + lastTpmError_);
+        return false;
+    }
+    // Exactly the NV size, raw bytes. Anything else (for example a
+    // warning mixed into the output) is a failure; the bytes are not
+    // logged.
+    if (output.size() != static_cast<size_t>(TPM_NV_SIZE)) {
+        lastTpmError_ = "tpm2_nvread returned " + to_string(output.size()) +
+                        " bytes, expected " + to_string(TPM_NV_SIZE);
+        ::clearSensitiveString(output);
+        logMsg(LOG_WARNING, string("Could not read TPM NV index ") +
+               TPM_NV_INDEX_STR + ": " + lastTpmError_);
+        return false;
+    }
+    data.swap(output);
+    return true;
 }
 
 void TPMPassphraseGenerator::clearSensitiveString(string &s) {
