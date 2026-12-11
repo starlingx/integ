@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 _VARIANT = os.environ.get(
-    'STX_DEBIAN_VARIANT', 'bullseye'
+    'STX_DEBIAN_VARIANT', 'trixie'
 )
 _MGR_PATH = os.path.join(
     os.path.dirname(__file__), '..', '..',
