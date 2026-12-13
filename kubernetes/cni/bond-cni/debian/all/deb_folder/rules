@@ -38,3 +38,6 @@ override_dh_auto_build:
 
 override_dh_install:
 	dh_install --sourcedir=$(INSTALL_DIR)
+	# dh_auto_install builds straight into the package directory, so the
+	# binary is also left in usr/bin. Ship it only in /usr/lib/cni.
+	rm -rf $(INSTALL_DIR)usr/bin
