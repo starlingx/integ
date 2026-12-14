@@ -1087,6 +1087,32 @@ void handle_ptp_port_down(AppState *state)
 }
 #endif /* UNIT_TEST_STUB_ACTUATORS */
 
+/* Clean-exit hand-back of the PTP SDP input pins. See header.
+ *
+ * ptp_pin_state mirrors the live REF0N state on the PPS device: it is read
+ * from the kernel by determine_current_master() on every DPLL event and set
+ * by handle_ptp_port_up()/handle_ptp_port_down(). DISCONNECTED at exit
+ * therefore means REF0N is disconnected now, normally because the liveness
+ * or no-GM guard of this process disabled it. In the puppet teardown
+ * ptp4l is stopped before dpll-mgr, so the subscription renewal can fail
+ * twice in that gap and fire handle_ptp_port_down(); without this the new
+ * configuration inherits REF0N disconnected and the PPS DPLL has no input.
+ * While dpll-mgr runs it already overrides any other disconnect of these
+ * pins (reconcile_ptp_pins()), so restoring here does not change who owns
+ * them. */
+void restore_ptp_pins_on_exit(AppState *state)
+{
+    if (!state || !state->dpll_sock || !state->pps_dpll_device_id)
+        return;
+
+    if (state->ptp_pin_state != DPLL_PIN_STATE_DISCONNECTED)
+        return;
+
+    pr_info("Exiting with PTP pins REF0P and REF0N disconnected: "
+            "restoring them to selectable\n");
+    handle_ptp_port_up(state);
+}
+
 /* pure decision — see header. */
 enum dpll_pin_state desired_ptp_pin_state(bool gm_present)
 {
@@ -1140,7 +1166,7 @@ void reconcile_ptp_pins(AppState *state)
         handle_ptp_port_up(state);
     } else {
         pr_info("reconcile_ptp_pins: backhaul GM absent, REF0N live=%d -> "
-                "asserting DISCONNECTED (Issue 17 guard)\n", live);
+                "asserting DISCONNECTED (no-GM guard)\n", live);
         handle_ptp_port_down(state);
     }
 }

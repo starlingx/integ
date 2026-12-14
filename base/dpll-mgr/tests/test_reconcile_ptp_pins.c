@@ -7,11 +7,11 @@
  *     pin state differs from desired (never set-to-same-state), and treats a
  *     live CONNECTED pin as already satisfying a SELECTABLE desire.
  *
- * These assertions encode the Known-Issue table:
- *   Issue 12  : GM present + REF0N disconnected -> SELECTABLE asserted (enables failover)
+ * These assertions encode the cases:
+ *   failover  : GM present + REF0N disconnected -> SELECTABLE asserted (enables failover)
  *   decay     : GM present + REF0N decayed to disconnected -> re-asserted (self-heal)
  *   steady    : GM present + REF0N already selectable/connected -> NO write
- *   Issue 17  : GM absent  + REF0N selectable -> DISCONNECTED asserted (false-lock guard)
+ *   no-GM     : GM absent  + REF0N selectable -> DISCONNECTED asserted (false-lock guard)
  *   steady    : GM absent  + REF0N already disconnected -> NO write
  *
  * reconcile_ptp_pins lives in ptp_protocol.c; we include that TU and stub the
@@ -37,7 +37,7 @@ static int g_down_calls;
  * The TU's own handle_ptp_port_up/down definitions are compiled out via the
  * UNIT_TEST_STUB_ACTUATORS guard added around them. */
 #define UNIT_TEST_STUB_ACTUATORS 1
-void handle_ptp_port_up(AppState *s)   { (void)s; g_up_calls++; }
+void handle_ptp_port_up(AppState *s)   { s->ptp_pin_state = DPLL_PIN_STATE_SELECTABLE; g_up_calls++; }
 void handle_ptp_port_down(AppState *s) { (void)s; g_down_calls++; }
 
 /* Pull in the unit under test. */
@@ -78,6 +78,22 @@ static void run(bool gm_present, enum dpll_pin_state live,
     run_live(gm_present, false, live, ups, downs);
 }
 
+/* helper: run restore_ptp_pins_on_exit with a given ptp_pin_state; returns the
+ * number of handle_ptp_port_up writes. */
+static int run_restore(enum dpll_pin_state pin_state, bool with_sock, __u32 pps_id)
+{
+    static int dummy;                       /* any non-NULL ynl_sock pointer */
+    AppState st;
+    memset(&st, 0, sizeof(st));
+    st.pps_dpll_device_id = pps_id;
+    st.dpll_sock = with_sock ? (struct ynl_sock *)&dummy : NULL;
+    st.ptp_pin_state = pin_state;
+    g_up_calls = 0;
+    g_down_calls = 0;
+    restore_ptp_pins_on_exit(&st);
+    return g_up_calls;
+}
+
 #define CHECK(cond, msg) do { \
     if (!(cond)) { printf("FAIL %s\n", msg); failures++; } \
     else         { printf("PASS %s\n", msg); } \
@@ -94,10 +110,10 @@ int main(void)
     CHECK(desired_ptp_pin_state(false) == DPLL_PIN_STATE_DISCONNECTED,
           "desired(gm=false)=DISCONNECTED");
 
-    /* --- Issue 12: GM present, pin disconnected -> assert SELECTABLE ------ */
+    /* --- failover: GM present, pin disconnected -> assert SELECTABLE ----- */
     run(true, DPLL_PIN_STATE_DISCONNECTED, &ups, &downs);
     CHECK(ups == 1 && downs == 0,
-          "Issue12: gm+disconnected -> one UP (SELECTABLE) write");
+          "failover: gm+disconnected -> one UP (SELECTABLE) write");
 
     /* --- decay self-heal: same as above (decay returns pin to disconnected) */
     run(true, DPLL_PIN_STATE_DISCONNECTED, &ups, &downs);
@@ -114,15 +130,15 @@ int main(void)
     CHECK(ups == 0 && downs == 0,
           "connected satisfies selectable -> no write (don't force down)");
 
-    /* --- Issue 17: GM absent, pin selectable -> assert DISCONNECTED ------- */
+    /* --- no-GM guard: GM absent, pin selectable -> assert DISCONNECTED --- */
     run(false, DPLL_PIN_STATE_SELECTABLE, &ups, &downs);
     CHECK(ups == 0 && downs == 1,
-          "Issue17: no-gm+selectable -> one DOWN (DISCONNECTED) write");
+          "no-GM: selectable -> one DOWN (DISCONNECTED) write");
 
-    /* --- Issue 17: GM absent, pin connected -> assert DISCONNECTED -------- */
+    /* --- no-GM guard: GM absent, pin connected -> assert DISCONNECTED ---- */
     run(false, DPLL_PIN_STATE_CONNECTED, &ups, &downs);
     CHECK(ups == 0 && downs == 1,
-          "Issue17: no-gm+connected -> one DOWN (DISCONNECTED) write");
+          "no-GM: connected -> one DOWN (DISCONNECTED) write");
 
     /* --- steady (already disconnected): NO write ------------------------- */
     run(false, DPLL_PIN_STATE_DISCONNECTED, &ups, &downs);
@@ -159,6 +175,39 @@ int main(void)
     run_live(true, false, DPLL_PIN_STATE_DISCONNECTED, &ups, &downs);
     CHECK(ups == 1 && downs == 0,
           "recovery: gm + !port_down + disconnected -> re-assert SELECTABLE");
+
+    /* --- restore on exit ------------------------------------------------- *
+     * puppet stops ptp4l before dpll-mgr; if the liveness guard fired in that
+     * gap (or the no-GM guard had already disconnected the pins), REF0N is
+     * disconnected at exit and the next configuration inherits it. */
+    CHECK(run_restore(DPLL_PIN_STATE_DISCONNECTED, true, 1) == 1 && g_down_calls == 0,
+          "exit: REF0N disconnected -> one UP (SELECTABLE) write, no DOWN");
+    CHECK(run_restore(DPLL_PIN_STATE_SELECTABLE, true, 1) == 0,
+          "exit: REF0N selectable -> no write");
+    CHECK(run_restore(DPLL_PIN_STATE_CONNECTED, true, 1) == 0,
+          "exit: REF0N connected -> no write");
+    CHECK(run_restore((enum dpll_pin_state)0, true, 1) == 0,
+          "exit: ptp_pin_state never set (REF0N not found) -> no write");
+    CHECK(run_restore(DPLL_PIN_STATE_DISCONNECTED, true, 0) == 0,
+          "exit: no PPS device id -> no write");
+    CHECK(run_restore(DPLL_PIN_STATE_DISCONNECTED, false, 1) == 0,
+          "exit: no dpll socket -> no write");
+    restore_ptp_pins_on_exit(NULL);
+    CHECK(1, "exit: NULL state does not crash");
+    {
+        /* idempotent: the (stubbed) port-up sets SELECTABLE, so a second call
+         * writes nothing */
+        static int dummy2;
+        AppState st;
+        memset(&st, 0, sizeof(st));
+        st.pps_dpll_device_id = 1;
+        st.dpll_sock = (struct ynl_sock *)&dummy2;
+        st.ptp_pin_state = DPLL_PIN_STATE_DISCONNECTED;
+        g_up_calls = 0;
+        restore_ptp_pins_on_exit(&st);
+        restore_ptp_pins_on_exit(&st);
+        CHECK(g_up_calls == 1, "exit: called twice -> one write only");
+    }
 
     if (failures) {
         printf("\n%d reconcile_ptp_pins assertion(s) FAILED\n", failures);

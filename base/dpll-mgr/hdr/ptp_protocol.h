@@ -110,7 +110,7 @@ int send_get_request(int sockfd, struct sockaddr_un *peer_addr,
 
 /*
  * Bounded deadline (ms) for get_and_wait_reply() to wait for a GET's reply.
- * Chosen from measured ptp4l management-reply latency on GNR-D (SX-047):
+ * Chosen from measured ptp4l management-reply latency on a GNR-D node:
  * p50 ~44us, p90 ~119us; the distribution is bimodal with nothing between
  * ~1ms and ~100ms, so 20ms sits in the dead band — ~150x the p90 for the
  * fast path, while capping worst-case blocking at 20ms per GET. Replies that
@@ -237,12 +237,24 @@ void handle_ptp_port_up(AppState *state);
 void handle_ptp_port_down(AppState *state);
 
 /**
+ * restore_ptp_pins_on_exit - Hand the PTP input pins back on a clean exit
+ * @state: Application state
+ *
+ * Called once after the main loop has returned (SIGTERM/SIGINT). If REF0N is
+ * disconnected on the PPS device at that point (liveness guard or no-GM
+ * guard, see handle_ptp_port_down()), set REF0P/REF0N back to SELECTABLE so
+ * the next configuration does not inherit a disconnected SDP input. Writes
+ * nothing when the pins are already SELECTABLE or CONNECTED.
+ */
+void restore_ptp_pins_on_exit(AppState *state);
+
+/**
  * desired_ptp_pin_state - Pure decision: what state should the PPS SDP input
  * pins (REF0P/REF0N) be in, given the current backhaul GM presence?
  *
- * The single invariant that subsumes Issue 12 (failover never
- * fires because REF0N was only promoted on a port event) and Issue 17 (false
- * lock to a GM-less backhaul): the SDP input pins are a valid DPLL failover
+ * The single invariant that subsumes two defects: failover that never
+ * fires because REF0N was only promoted on a port event, and a false
+ * lock to a GM-less backhaul. The SDP input pins are a valid DPLL failover
  * candidate IFF the backhaul is currently tracking a grandmaster.
  *
  *   gm_present == true   -> DPLL_PIN_STATE_SELECTABLE
