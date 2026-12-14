@@ -15,6 +15,9 @@
  *   MOCK_ACCESS_SEQ  - e.g. "-1,0,-1"
  *   MOCK_PCLOSE_SEQ  - e.g. "0,0,0,256" (per-call pclose return values)
  *   MOCK_POPEN_SEQ   - e.g. "data1|data2|data3" (pipe-separated)
+ *   MOCK_POPEN_STDERR_SEQ - per-call stderr for a read-mode command that
+ *                      sends it to a file (" 2>'<path>'"); if unset, that
+ *                      file gets the same text as stdout
  *
  * popen() in write mode ("w") models a command that the code feeds through
  * stdin, as cryptsetupWithPassphrase() does: it is counted and recorded like
@@ -32,6 +35,9 @@
  *   mock_get_last_system_cmd() - last command passed to system() or to a
  *                                write-mode popen()
  *   mock_get_last_popen_input() - bytes written to the last write-mode popen()
+ *   mock_get_sleep_count() / mock_get_sleep_total() - sleep() calls and the
+ *                             seconds asked for (sleep() returns at once)
+ *   mock_get_syslog_count_at(priority) - syslog() calls at one priority
  */
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +63,9 @@ static size_t s_last_popen_input_len = 0;
 static FILE *s_w_stream = NULL;
 static char *s_w_buf = NULL;
 static size_t s_w_size = 0;
+static int s_sleep_count = 0;
+static unsigned int s_sleep_total = 0;
+static int s_syslog_prio_count[8] = {0};
 
 extern "C" void mock_reset_counts() {
     s_popen_count = 0;
@@ -68,10 +77,18 @@ extern "C" void mock_reset_counts() {
     s_last_syslog_priority = 0;
     s_last_popen_input[0] = '\0';
     s_last_popen_input_len = 0;
+    s_sleep_count = 0;
+    s_sleep_total = 0;
+    memset(s_syslog_prio_count, 0, sizeof(s_syslog_prio_count));
 }
 
 extern "C" int mock_get_popen_count() { return s_popen_count; }
 extern "C" int mock_get_system_count() { return s_system_count; }
+extern "C" int mock_get_sleep_count() { return s_sleep_count; }
+extern "C" unsigned int mock_get_sleep_total() { return s_sleep_total; }
+extern "C" int mock_get_syslog_count_at(int priority) {
+    return (priority >= 0 && priority < 8) ? s_syslog_prio_count[priority] : 0;
+}
 extern "C" const char *mock_get_last_popen_cmd() { return s_last_popen_cmd; }
 extern "C" const char *mock_get_last_system_cmd() { return s_last_system_cmd; }
 extern "C" const char *mock_get_last_syslog_msg() { return s_last_syslog_msg; }
@@ -134,6 +151,35 @@ static const char *next_seq_str(const char *seq_name,
 
 /* ── Mocked system calls ── */
 
+/* A read-mode command whose stderr goes to a file (" 2>'<path>'") gets
+   that file written: with the next MOCK_POPEN_STDERR_SEQ item if the
+   variable is set, otherwise with the same text as its stdout, so tests
+   that do not care about the split see the error text either way. */
+static void write_stderr_file(const char *cmd, const char *stdout_text) {
+    const char *p = cmd ? strstr(cmd, " 2>'") : NULL;
+    if (!p)
+        return;
+    p += 4;
+    const char *end = strchr(p, '\'');
+    if (!end || end == p)
+        return;
+    char path[256];
+    size_t len = (size_t)(end - p);
+    if (len >= sizeof(path))
+        return;
+    memcpy(path, p, len);
+    path[len] = '\0';
+    const char *seq = getenv("MOCK_POPEN_STDERR_SEQ");
+    const char *text = (seq && seq[0])
+        ? next_seq_str("MOCK_POPEN_STDERR_SEQ", "MOCK_POPEN_STDERR_SEQ")
+        : stdout_text;
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
 extern "C" int system(const char *cmd) {
     s_system_count++;
     if (cmd) {
@@ -177,6 +223,7 @@ extern "C" FILE *popen(const char *cmd, const char *mode) {
     static char popen_buf[4096];
     strncpy(popen_buf, data, sizeof(popen_buf) - 1);
     popen_buf[sizeof(popen_buf) - 1] = '\0';
+    write_stderr_file(cmd, popen_buf);
     return fmemopen(popen_buf, strlen(popen_buf), "r");
 }
 
@@ -227,7 +274,8 @@ extern "C" int kill(pid_t pid, int sig) {
 }
 
 extern "C" unsigned int sleep(unsigned int seconds) {
-    (void)seconds;
+    s_sleep_count++;
+    s_sleep_total += seconds;
     return 0;
 }
 
@@ -238,6 +286,8 @@ extern "C" void openlog(const char *ident, int option, int facility) {
 extern "C" void syslog(int priority, const char *format, ...) {
     s_syslog_count++;
     s_last_syslog_priority = priority;
+    if (LOG_PRI(priority) >= 0 && LOG_PRI(priority) < 8)
+        s_syslog_prio_count[LOG_PRI(priority)]++;
     va_list args;
     va_start(args, format);
     vsnprintf(s_last_syslog_msg, sizeof(s_last_syslog_msg), format, args);

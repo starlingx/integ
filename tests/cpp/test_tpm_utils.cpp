@@ -7,7 +7,8 @@
  * Unit tests for the TPM passphrase building blocks in
  * PassphraseGenerator.cpp: clearSensitiveString(), cryptsetupWithPassphrase(),
  * generateHwidPassphrase(), readRandomBytes(), readOwnerAuthFromFile(),
- * TPMPassphraseGenerator::detectTPM() and the TPM NV index operations.
+ * TPMPassphraseGenerator::detectTPM(), the TPM NV index operations and the
+ * sealing (sealNewPassphrase) and unsealing (unsealPassphrase) flows.
  *
  * Linked directly with mock_system.o, which replaces system(), popen() and
  * pclose() so no real command runs. See mock_system.cpp for the env vars.
@@ -33,6 +34,9 @@ extern "C" const char *mock_get_last_syslog_msg();
 extern "C" int mock_get_last_syslog_priority();
 extern "C" const char *mock_get_last_popen_input();
 extern "C" size_t mock_get_last_popen_input_len();
+extern "C" int mock_get_sleep_count();
+extern "C" unsigned int mock_get_sleep_total();
+extern "C" int mock_get_syslog_count_at(int priority);
 
 static int tests_run = 0;
 static int tests_passed = 0;
@@ -58,6 +62,7 @@ static void reset_env() {
     unsetenv("MOCK_POPEN_NULL");
     unsetenv("MOCK_POPEN_W_NULL");
     unsetenv("MOCK_POPEN_SEQ");
+    unsetenv("MOCK_POPEN_STDERR_SEQ");
     unsetenv("MOCK_POPEN_DATA");
     unsetenv("MOCK_PCLOSE_SEQ");
     unsetenv("MOCK_PCLOSE_RC");
@@ -343,13 +348,33 @@ void test_owner_auth_reads_raw_bytes() {
 }
 
 void test_owner_auth_reads_32_byte_file() {
+    /* The platform format: 16 random bytes written as 32 hex
+       characters, no trailing newline. Read back unchanged. */
     std::string raw;
-    readRandomBytes(raw, 32);
-    std::string path = write_temp_file(raw, 0400);
+    readRandomBytes(raw, 16);
+    static const char hex[] = "0123456789abcdef";
+    std::string content;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        content += hex[c >> 4];
+        content += hex[c & 0x0f];
+    }
+    ASSERT_EQ(content.size(), (size_t)32);
+    std::string path = write_temp_file(content, 0400);
     std::string auth;
     ASSERT_TRUE(readOwnerAuthFromFile(path, auth));
     ASSERT_EQ(auth.size(), (size_t)32);
-    ASSERT_EQ(auth, raw);
+    ASSERT_EQ(auth, content);
+    unlink(path.c_str());
+}
+
+void test_owner_auth_trailing_newline_not_stripped() {
+    /* The reader returns the file as is; it does not strip a newline. */
+    std::string content = "0123456789abcdef0123456789abcdef\n";
+    std::string path = write_temp_file(content, 0400);
+    std::string auth;
+    ASSERT_TRUE(readOwnerAuthFromFile(path, auth));
+    ASSERT_EQ(auth, content);
     unlink(path.c_str());
 }
 
@@ -515,6 +540,9 @@ class TPMPassphraseGeneratorTestAccess {
     }
     static const std::string &lastError(TPMPassphraseGenerator &g) {
         return g.lastTpmError_;
+    }
+    static void setAuthFile(TPMPassphraseGenerator &g, const std::string &p) {
+        g.ownerAuthFile_ = p;
     }
 };
 typedef TPMPassphraseGeneratorTestAccess NV;
@@ -863,6 +891,16 @@ void test_nv_write_restores_sigpipe_handler() {
     ASSERT_TRUE(before.sa_handler == after.sa_handler);
 }
 
+/* True if the stderr file named in a command (" 2>'<path>'") still exists. */
+static bool stderr_file_left(const std::string &cmd) {
+    size_t p = cmd.find(" 2>'");
+    if (p == std::string::npos)
+        return false;
+    size_t e = cmd.find('\'', p + 4);
+    struct stat st;
+    return stat(cmd.substr(p + 4, e - p - 4).c_str(), &st) == 0;
+}
+
 void test_nv_read_returns_raw_bytes() {
     reset_env();
     std::string secret = "0123456789abcdefghijklmnopqrstuv";   /* 32 bytes */
@@ -872,18 +910,52 @@ void test_nv_read_returns_raw_bytes() {
     std::string data;
     ASSERT_TRUE(NV::read(g, data));
     ASSERT_EQ(data, secret);
-    ASSERT_EQ(std::string(mock_get_last_popen_cmd()),
+    /* stderr goes to a private temporary file, not into the data */
+    std::string cmd = mock_get_last_popen_cmd();
+    ASSERT_EQ(cmd.substr(0, cmd.find(" 2>")),
               std::string("timeout 5s tpm2_nvread 0x01800001 -C o "
                           "-P file:/etc/platform/.tpm_owner_auth -s 32 "
-                          "-T tabrmd: 2>&1"));
+                          "-T tabrmd:"));
+    ASSERT_STR_CONTAINS(cmd.c_str(), " 2>'/tmp/luks-fs-mgr-tpm.");
+    ASSERT_STR_NOT_CONTAINS(cmd.c_str(), "2>&1");
+    ASSERT_TRUE(!stderr_file_left(cmd));
     ASSERT_STR_NOT_CONTAINS(mock_get_last_syslog_msg(), "0123456789");
+}
+
+void test_nv_read_warning_on_stderr_is_not_mixed_in() {
+    /* a successful read with a warning on stderr: not retried, data intact */
+    reset_env();
+    std::string secret = "0123456789abcdefghijklmnopqrstuv";
+    setenv("MOCK_POPEN_DATA", secret.c_str(), 1);
+    setenv("MOCK_POPEN_STDERR_SEQ",
+           "WARNING:tcti:src/tss2-tcti/tcti-tabrmd.c:1:x() something\n", 1);
+    setenv("MOCK_PCLOSE_RC", "0", 1);
+    TPMPassphraseGenerator g;
+    std::string data;
+    ASSERT_TRUE(NV::read(g, data));
+    ASSERT_EQ(data, secret);
+    ASSERT_EQ(mock_get_popen_count(), 1);
+    ASSERT_TRUE(!stderr_file_left(mock_get_last_popen_cmd()));
+}
+
+void test_nv_read_failure_takes_the_error_line_from_stderr() {
+    reset_env();
+    setenv("MOCK_POPEN_DATA", "", 1);                  /* nothing on stdout */
+    setenv("MOCK_POPEN_STDERR_SEQ", ERR_BAD_AUTH, 1);
+    setenv("MOCK_PCLOSE_RC", "256", 1);
+    TPMPassphraseGenerator g;
+    std::string data = "stale";
+    ASSERT_FALSE(NV::read(g, data));
+    ASSERT_TRUE(data.empty());
+    ASSERT_STR_CONTAINS(NV::lastError(g).c_str(), "Esys_NV_Read(0x9A2)");
+    ASSERT_TRUE(!stderr_file_left(mock_get_last_popen_cmd()));
 }
 
 void test_nv_read_wrong_size_fails_without_logging_bytes() {
     const char *outs[] = {
         "0123456789abcdefghijklmnopqrstu",                  /* 31 */
         "0123456789abcdefghijklmnopqrstuvw",                /* 33 */
-        "WARNING: x\n0123456789abcdefghijklmnopqrstuv",     /* warning mixed in */
+        "x\n0123456789abcdefghijklmnopqrstuv",              /* 34 */
     };
     for (size_t i = 0; i < 3; ++i) {
         reset_env();
@@ -933,6 +1005,403 @@ void test_nv_remove_failure() {
     ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "0x9A2");
 }
 
+/* ── Sealing flow: sealNewPassphrase / generatePassphrase ── */
+
+/* Outputs for MOCK_POPEN_SEQ ("|" separates calls, so no "|" inside). */
+static const char *OUT_UNDEFINED =
+    "ERROR: Esys_TR_FromTPMPublic(0x18B) - tpm:handle(1):the handle is not "
+    "correct for the use\nERROR: Unable to run tpm2_nvreadpublic\n";
+static const char *OUT_NV_DEFINED =
+    "ERROR: Esys_NV_DefineSpace(0x14C) - tpm:error(2.0): NV Index or "
+    "persistent object already defined\n";
+static const char *OUT_BAD_AUTH_DEFINE =
+    "ERROR: Esys_NV_DefineSpace(0x9A2) - tpm:session(1):authorization "
+    "failure without DA implications\n";
+static const char *OUT_BAD_AUTH_UNDEFINE =
+    "ERROR: Esys_NV_UndefineSpace(0x9A2) - tpm:session(1):authorization "
+    "failure without DA implications\n";
+static const char *OUT_OK = "\n";
+static const char *AUTH_HEX = "0123456789abcdef0123456789abcdef";
+
+/* A generator whose owner-auth file is a temporary 32-hex-character file. */
+struct SealFixture {
+    TPMPassphraseGenerator g;
+    std::string authPath;
+    SealFixture() {
+        authPath = write_temp_file(AUTH_HEX, 0400);
+        NV::setAuthFile(g, authPath);
+    }
+    ~SealFixture() { unlink(authPath.c_str()); }
+};
+
+static std::string seq(std::initializer_list<std::string> parts) {
+    std::string out;
+    for (const std::string &p : parts) {
+        if (!out.empty())
+            out += "|";
+        out += p;
+    }
+    return out;
+}
+
+static void set_calls(const std::string &outputs, const char *rcs) {
+    reset_env();
+    setenv("MOCK_POPEN_SEQ", outputs.c_str(), 1);
+    setenv("MOCK_PCLOSE_SEQ", rcs, 1);
+}
+
+static std::string ours() { return nv_public("0x20020002", "32"); }
+static std::string foreign() { return nv_public("0x40004", "32"); }
+
+void test_seal_absent_defines_and_writes() {
+    SealFixture f;
+    set_calls(seq({OUT_UNDEFINED, OUT_OK}), "256,0");
+    std::string p = "old";
+    ASSERT_TRUE(f.g.sealNewPassphrase(p, false));
+    ASSERT_EQ(p.size(), (size_t)TPM_PASSPHRASE_SIZE);
+    ASSERT_EQ(mock_get_popen_count(), 2);          /* readpublic, define */
+    ASSERT_EQ(mock_get_system_count(), 1);         /* write through stdin */
+    /* the passphrase went to tpm2_nvwrite on stdin, not on a command line */
+    ASSERT_EQ(mock_get_last_popen_input_len(), (size_t)TPM_PASSPHRASE_SIZE);
+    ASSERT_EQ(std::string(mock_get_last_popen_input(),
+                          mock_get_last_popen_input_len()), p);
+    ASSERT_STR_CONTAINS(mock_get_last_system_cmd(), "tpm2_nvwrite 0x01800001");
+    ASSERT_STR_CONTAINS(mock_get_last_system_cmd(),
+                        ("-P file:" + f.authPath).c_str());
+    ASSERT_EQ(mock_get_last_syslog_priority(), 6);             /* LOG_INFO */
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "Sealed a new passphrase");
+    ASSERT_EQ(mock_get_syslog_count_at(3), 0);                /* no LOG_ERR */
+}
+
+void test_seal_absent_also_with_vault() {
+    /* An absent index is defined whether or not a vault exists. */
+    SealFixture f;
+    set_calls(seq({OUT_UNDEFINED, OUT_OK}), "256,0");
+    std::string p;
+    ASSERT_TRUE(f.g.sealNewPassphrase(p, true));
+    ASSERT_EQ(p.size(), (size_t)TPM_PASSPHRASE_SIZE);
+}
+
+void test_seal_two_seals_differ() {
+    SealFixture f;
+    std::string a, b;
+    set_calls(seq({OUT_UNDEFINED, OUT_OK}), "256,0");
+    ASSERT_TRUE(f.g.sealNewPassphrase(a, false));
+    set_calls(seq({OUT_UNDEFINED, OUT_OK}), "256,0");
+    ASSERT_TRUE(f.g.sealNewPassphrase(b, false));
+    ASSERT_TRUE(a != b);
+}
+
+void test_seal_owner_auth_missing() {
+    TPMPassphraseGenerator g;
+    NV::setAuthFile(g, "/tmp/tpm_utils_no_such_auth_file");
+    reset_env();
+    std::string p = "old";
+    ASSERT_FALSE(g.sealNewPassphrase(p, false));
+    ASSERT_TRUE(p.empty());
+    ASSERT_EQ(mock_get_popen_count(), 0);          /* TPM never contacted */
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_EQ(mock_get_last_syslog_priority(), 3);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "absent or unreadable");
+}
+
+void test_seal_unknown_leaves_index() {
+    /* timeout, tpm2-abrmd unavailable, other response code */
+    const char *outs[] = { "\n", "ERROR: Could not load tcti\n",
+                           "ERROR: Esys_TR_FromTPMPublic(0x921) - x\n" };
+    const char *rcs[] = { "31744", "256", "256" };
+    for (size_t i = 0; i < 3; ++i) {
+        SealFixture f;
+        set_calls(outs[i], rcs[i]);
+        std::string p;
+        ASSERT_FALSE(f.g.sealNewPassphrase(p, false));
+        ASSERT_TRUE(p.empty());
+        ASSERT_EQ(mock_get_popen_count(), 1);      /* the check only */
+        ASSERT_EQ(mock_get_system_count(), 0);     /* nothing written */
+        ASSERT_EQ(mock_get_last_syslog_priority(), 3);
+        ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "is unknown");
+        ASSERT_EQ(mock_get_sleep_count(), 0);      /* not retried */
+    }
+}
+
+void test_seal_foreign_leaves_index() {
+    SealFixture f;
+    set_calls(foreign(), "0");
+    std::string p;
+    ASSERT_FALSE(f.g.sealNewPassphrase(p, false));
+    ASSERT_EQ(mock_get_popen_count(), 1);
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_EQ(mock_get_last_syslog_priority(), 3);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "in use by something");
+}
+
+void test_seal_ours_with_vault_leaves_index() {
+    SealFixture f;
+    set_calls(ours(), "0");
+    std::string p;
+    ASSERT_FALSE(f.g.sealNewPassphrase(p, true));
+    ASSERT_EQ(mock_get_popen_count(), 1);          /* no undefine, no define */
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "a vault may need it");
+}
+
+void test_generate_passphrase_keeps_index_of_ours() {
+    /* generatePassphrase() assumes a vault may exist. */
+    SealFixture f;
+    set_calls(ours(), "0");
+    std::string p;
+    ASSERT_FALSE(f.g.generatePassphrase(p));
+    ASSERT_EQ(mock_get_popen_count(), 1);
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_popen_cmd(), "nvundefine");
+}
+
+void test_generate_passphrase_seals_when_absent() {
+    SealFixture f;
+    set_calls(seq({OUT_UNDEFINED, OUT_OK}), "256,0");
+    std::string p;
+    ASSERT_TRUE(f.g.generatePassphrase(p));
+    ASSERT_EQ(p.size(), (size_t)TPM_PASSPHRASE_SIZE);
+}
+
+void test_seal_ours_without_vault_reclaims() {
+    SealFixture f;
+    set_calls(seq({ours(), OUT_OK, OUT_OK}), "0,0,0");
+    std::string p;
+    ASSERT_TRUE(f.g.sealNewPassphrase(p, false));
+    ASSERT_EQ(mock_get_popen_count(), 3);          /* check, undefine, define */
+    ASSERT_STR_CONTAINS(mock_get_last_popen_cmd(), "tpm2_nvdefine");
+    ASSERT_EQ(mock_get_system_count(), 1);
+    ASSERT_EQ(p.size(), (size_t)TPM_PASSPHRASE_SIZE);
+}
+
+void test_seal_reclaim_remove_rejected() {
+    SealFixture f;
+    set_calls(seq({ours(), OUT_BAD_AUTH_UNDEFINE}), "0,256");
+    std::string p;
+    ASSERT_FALSE(f.g.sealNewPassphrase(p, false));
+    ASSERT_EQ(mock_get_popen_count(), 2);          /* no define after it */
+    ASSERT_STR_CONTAINS(mock_get_last_popen_cmd(), "tpm2_nvundefine");
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_EQ(mock_get_last_syslog_priority(), 3);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "could not remove");
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "0x9A2");
+}
+
+void test_seal_nv_defined_rechecks_and_reclaims() {
+    /* Absent at the check, then the define finds it defined. */
+    SealFixture f;
+    set_calls(seq({OUT_UNDEFINED, OUT_NV_DEFINED, ours(), OUT_OK, OUT_OK}),
+              "256,256,0,0,0");
+    std::string p;
+    ASSERT_TRUE(f.g.sealNewPassphrase(p, false));
+    ASSERT_EQ(mock_get_popen_count(), 5);
+    ASSERT_EQ(mock_get_syslog_count_at(4) >= 1, true);  /* the warning */
+}
+
+void test_seal_nv_defined_then_foreign() {
+    SealFixture f;
+    set_calls(seq({OUT_UNDEFINED, OUT_NV_DEFINED, foreign()}), "256,256,0");
+    std::string p;
+    ASSERT_FALSE(f.g.sealNewPassphrase(p, false));
+    ASSERT_EQ(mock_get_popen_count(), 3);
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "in use by something");
+}
+
+void test_seal_nv_defined_with_vault_leaves_index() {
+    SealFixture f;
+    set_calls(seq({OUT_UNDEFINED, OUT_NV_DEFINED, ours()}), "256,256,0");
+    std::string p;
+    ASSERT_FALSE(f.g.sealNewPassphrase(p, true));
+    ASSERT_EQ(mock_get_popen_count(), 3);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "a vault may need it");
+}
+
+void test_seal_nv_defined_twice_stops() {
+    /* Not retried blindly: one re-check, then stop. */
+    SealFixture f;
+    set_calls(seq({OUT_UNDEFINED, OUT_NV_DEFINED, OUT_UNDEFINED,
+                   OUT_NV_DEFINED}), "256,256,256,256");
+    std::string p;
+    ASSERT_FALSE(f.g.sealNewPassphrase(p, false));
+    ASSERT_EQ(mock_get_popen_count(), 4);
+    ASSERT_EQ(mock_get_last_syslog_priority(), 3);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "0x14C");
+}
+
+void test_seal_define_rejected_not_rechecked() {
+    SealFixture f;
+    set_calls(seq({OUT_UNDEFINED, OUT_BAD_AUTH_DEFINE}), "256,256");
+    std::string p;
+    ASSERT_FALSE(f.g.sealNewPassphrase(p, false));
+    ASSERT_EQ(mock_get_popen_count(), 2);
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_EQ(mock_get_last_syslog_priority(), 3);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "could not define");
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "0x9A2");
+}
+
+void test_seal_write_failure_removes_index() {
+    SealFixture f;
+    set_calls(seq({OUT_UNDEFINED, OUT_OK, OUT_OK}), "256,0,0");
+    setenv("MOCK_SYSTEM_RC", "256", 1);            /* tpm2_nvwrite fails */
+    std::string p = "old";
+    ASSERT_FALSE(f.g.sealNewPassphrase(p, false));
+    ASSERT_TRUE(p.empty());
+    ASSERT_EQ(mock_get_popen_count(), 3);          /* ... and undefine */
+    ASSERT_STR_CONTAINS(mock_get_last_popen_cmd(), "tpm2_nvundefine");
+    ASSERT_TRUE(mock_get_syslog_count_at(3) >= 1);
+}
+
+void test_seal_write_failure_remove_failure_logged() {
+    SealFixture f;
+    set_calls(seq({OUT_UNDEFINED, OUT_OK, OUT_BAD_AUTH_UNDEFINE}), "256,0,256");
+    setenv("MOCK_SYSTEM_RC", "256", 1);
+    std::string p;
+    ASSERT_FALSE(f.g.sealNewPassphrase(p, false));
+    ASSERT_EQ(mock_get_last_syslog_priority(), 3);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "after the failure");
+}
+
+void test_seal_secrets_not_logged() {
+    SealFixture f;
+    set_calls(seq({OUT_UNDEFINED, OUT_OK}), "256,0");
+    std::string p;
+    ASSERT_TRUE(f.g.sealNewPassphrase(p, false));
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_syslog_msg(), AUTH_HEX);
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_popen_cmd(), AUTH_HEX);
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_system_cmd(), AUTH_HEX);
+}
+
+/* ── Unsealing flow: unsealPassphrase ── */
+
+static const std::string NV_DATA(TPM_NV_SIZE, 'A');
+
+static std::string nv_read_error(const char *rc) {
+    return std::string("ERROR: Esys_NV_Read(") + rc + ") - tpm:x\n"
+           "ERROR: Unable to run tpm2_nvread\n";
+}
+
+void test_unseal_first_attempt() {
+    SealFixture f;
+    set_calls(NV_DATA, "0");
+    std::string p;
+    ASSERT_TRUE(f.g.unsealPassphrase(p));
+    ASSERT_EQ(p, NV_DATA);
+    ASSERT_TRUE(f.g.lastUnsealResult() == UnsealResult::Unsealed);
+    ASSERT_EQ(mock_get_popen_count(), 1);
+    ASSERT_EQ(mock_get_sleep_count(), 0);
+    ASSERT_STR_CONTAINS(mock_get_last_popen_cmd(),
+                        ("tpm2_nvread 0x01800001 -C o -P file:" +
+                         f.authPath + " -s 32").c_str());
+}
+
+void test_unseal_owner_auth_missing_no_read() {
+    TPMPassphraseGenerator g;
+    NV::setAuthFile(g, "/tmp/tpm_utils_no_such_auth_file");
+    reset_env();
+    std::string p = "old";
+    ASSERT_FALSE(g.unsealPassphrase(p));
+    ASSERT_TRUE(p.empty());
+    ASSERT_TRUE(g.lastUnsealResult() == UnsealResult::OwnerAuthMissing);
+    ASSERT_EQ(mock_get_popen_count(), 0);
+    ASSERT_EQ(mock_get_last_syslog_priority(), 3);
+}
+
+void test_unseal_auth_rejection_not_retried() {
+    /* BAD_AUTH and AUTH_FAIL from the TPM, any session/parameter bits */
+    const char *codes[] = { "0x9A2", "0x98E", "0xA2", "0x8E", "0x9E2",
+                            "0xFA2", "0x9a2" };
+    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); ++i) {
+        SealFixture f;
+        set_calls(nv_read_error(codes[i]), "256");
+        std::string p;
+        ASSERT_FALSE(f.g.unsealPassphrase(p));
+        ASSERT_TRUE(f.g.lastUnsealResult() == UnsealResult::OwnerAuthRejected);
+        ASSERT_EQ(mock_get_popen_count(), 1);
+        ASSERT_EQ(mock_get_sleep_count(), 0);
+        ASSERT_EQ(mock_get_syslog_count_at(2), 0);        /* no LOG_CRIT */
+        ASSERT_EQ(mock_get_last_syslog_priority(), 3);
+        ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "rejected the owner");
+    }
+}
+
+void test_unseal_lookalikes_are_retried() {
+    /* other layers, format-zero, lockout, other numbers: generic */
+    const char *codes[] = { "0x7000E", "0xB0022", "0xA00A2", "0x22", "0xE",
+                            "0x921", "0x98F", "0x1000009A2", "0x18B" };
+    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); ++i) {
+        SealFixture f;
+        set_calls(nv_read_error(codes[i]), "256");
+        std::string p;
+        ASSERT_FALSE(f.g.unsealPassphrase(p));
+        ASSERT_TRUE(f.g.lastUnsealResult() == UnsealResult::TpmFailure);
+        ASSERT_EQ(mock_get_popen_count(), TPM_MAX_RETRIES);
+    }
+}
+
+void test_unseal_retries_then_succeeds() {
+    SealFixture f;
+    set_calls(seq({"\n", nv_read_error("0x921"), NV_DATA}), "31744,256,0");
+    std::string p;
+    ASSERT_TRUE(f.g.unsealPassphrase(p));
+    ASSERT_EQ(p, NV_DATA);
+    ASSERT_TRUE(f.g.lastUnsealResult() == UnsealResult::Unsealed);
+    ASSERT_EQ(mock_get_popen_count(), 3);
+    ASSERT_EQ(mock_get_sleep_count(), 2);
+    ASSERT_EQ(mock_get_sleep_total(), (unsigned)(2 * TPM_RETRY_DELAY_SECS));
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "on attempt 3");
+}
+
+void test_unseal_all_attempts_fail_crit() {
+    SealFixture f;
+    set_calls("\n", "31744");                       /* every read times out */
+    std::string p = "old";
+    ASSERT_FALSE(f.g.unsealPassphrase(p));
+    ASSERT_TRUE(p.empty());
+    ASSERT_TRUE(f.g.lastUnsealResult() == UnsealResult::TpmFailure);
+    ASSERT_EQ(mock_get_popen_count(), TPM_MAX_RETRIES);
+    ASSERT_EQ(mock_get_sleep_count(), TPM_MAX_RETRIES - 1);
+    ASSERT_EQ(mock_get_syslog_count_at(2), 1);              /* one LOG_CRIT */
+    ASSERT_EQ(mock_get_last_syslog_priority(), 2);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "after 3 attempts");
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "timed out after 5");
+    /* the retries are logged with the attempt number */
+    ASSERT_TRUE(mock_get_syslog_count_at(4) >= TPM_MAX_RETRIES - 1);
+    /* nothing else ran: no cryptsetup, so no recoverVault-style retry */
+    ASSERT_EQ(mock_get_system_count(), 0);
+}
+
+void test_unseal_wrong_size_is_generic() {
+    SealFixture f;
+    set_calls("short\n", "0");
+    std::string p;
+    ASSERT_FALSE(f.g.unsealPassphrase(p));
+    ASSERT_TRUE(f.g.lastUnsealResult() == UnsealResult::TpmFailure);
+    ASSERT_EQ(mock_get_popen_count(), TPM_MAX_RETRIES);
+    ASSERT_STR_NOT_CONTAINS(mock_get_last_syslog_msg(), "short");
+}
+
+void test_unseal_no_code_is_generic() {
+    SealFixture f;
+    set_calls("ERROR: something without a code\n", "256");
+    std::string p;
+    ASSERT_FALSE(f.g.unsealPassphrase(p));
+    ASSERT_TRUE(f.g.lastUnsealResult() == UnsealResult::TpmFailure);
+    ASSERT_EQ(mock_get_popen_count(), TPM_MAX_RETRIES);
+}
+
+void test_unseal_result_reset_on_next_call() {
+    SealFixture f;
+    set_calls(nv_read_error("0x9A2"), "256");
+    std::string p;
+    ASSERT_FALSE(f.g.unsealPassphrase(p));
+    ASSERT_TRUE(f.g.lastUnsealResult() == UnsealResult::OwnerAuthRejected);
+    set_calls(NV_DATA, "0");
+    ASSERT_TRUE(f.g.unsealPassphrase(p));
+    ASSERT_TRUE(f.g.lastUnsealResult() == UnsealResult::Unsealed);
+}
+
 int main() {
     test_clear_zeroes_heap_buffer();
     test_clear_zeroes_short_string();
@@ -965,6 +1434,7 @@ int main() {
 
     test_owner_auth_reads_raw_bytes();
     test_owner_auth_reads_32_byte_file();
+    test_owner_auth_trailing_newline_not_stripped();
     test_owner_auth_missing_file();
     test_owner_auth_empty_file();
     test_owner_auth_directory();
@@ -1006,10 +1476,40 @@ int main() {
     test_nv_write_popen_fails();
     test_nv_write_restores_sigpipe_handler();
     test_nv_read_returns_raw_bytes();
+    test_nv_read_warning_on_stderr_is_not_mixed_in();
+    test_nv_read_failure_takes_the_error_line_from_stderr();
     test_nv_read_wrong_size_fails_without_logging_bytes();
     test_nv_read_auth_failure_logs_code();
     test_nv_remove_command();
     test_nv_remove_failure();
+    test_seal_absent_defines_and_writes();
+    test_seal_absent_also_with_vault();
+    test_seal_two_seals_differ();
+    test_seal_owner_auth_missing();
+    test_seal_unknown_leaves_index();
+    test_seal_foreign_leaves_index();
+    test_seal_ours_with_vault_leaves_index();
+    test_generate_passphrase_keeps_index_of_ours();
+    test_generate_passphrase_seals_when_absent();
+    test_seal_ours_without_vault_reclaims();
+    test_seal_reclaim_remove_rejected();
+    test_seal_nv_defined_rechecks_and_reclaims();
+    test_seal_nv_defined_then_foreign();
+    test_seal_nv_defined_with_vault_leaves_index();
+    test_seal_nv_defined_twice_stops();
+    test_seal_define_rejected_not_rechecked();
+    test_seal_write_failure_removes_index();
+    test_seal_write_failure_remove_failure_logged();
+    test_seal_secrets_not_logged();
+    test_unseal_first_attempt();
+    test_unseal_owner_auth_missing_no_read();
+    test_unseal_auth_rejection_not_retried();
+    test_unseal_lookalikes_are_retried();
+    test_unseal_retries_then_succeeds();
+    test_unseal_all_attempts_fail_crit();
+    test_unseal_wrong_size_is_generic();
+    test_unseal_no_code_is_generic();
+    test_unseal_result_reset_on_next_call();
 
     std::cout << "\n=== TPM utility test results ===" << std::endl;
     std::cout << "Tests run:    " << tests_run << std::endl;
