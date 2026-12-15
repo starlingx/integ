@@ -1385,7 +1385,8 @@ void process_dpll_master_state(AppState *state, struct ynl_sock *dpll_sock)
      * every cycle, using the live pin_states[] just refreshed above. Makes
      * REF0N selectability autonomous (no longer dependent on a port bounce)
      * and self-heals decay — the enabler for GNSS->backhaul failover without
-     * an operator action. Write-on-change only; GM-gated (Issue 17). */
+     * an operator action. Write-on-change only; GM-gated, so a GM-less
+     * backhaul is never selectable. */
     reconcile_ptp_pins(state);
 
     /* Detect lock status change (independent of master change) */
@@ -2237,6 +2238,7 @@ int main(int argc, char *argv[])
     /* Signal systemd that we are shutting down */
     sd_notify(0, "STOPPING=1");
     pr_info("Shutting down...\n");
+    restore_ptp_pins_on_exit(&state);
     cleanup_state(&state);
     
     /* Cleanup configuration */

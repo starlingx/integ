@@ -38,7 +38,7 @@ static int                 g_test_has_pin   = 0;
 static char                g_test_label[32] = {0};
 static int                 g_test_live_state = 0;   /* enum dpll_pin_state value */
 
-/* Dual-parent modelling for the EEC-vs-PPS selection test (Finding 1). When
+/* Dual-parent modelling for the EEC-vs-PPS selection test. When
  * g_test_dual is set, the double returns two parent_device entries carrying
  * distinct parent_id/state so we can prove selection is by device identity,
  * not array index. parent_device[g_test_eec_idx] is the EEC device
@@ -175,7 +175,7 @@ static void seed_one_pin(AppState *st, const char *pin_name, const char *pkg, in
     st->pps_priority_table[0].priority = prio;
     st->lock_status = DPLL_LOCK_STATUS_LOCKED_HO_ACQ;
     st->current_master = PIN_SOURCE_UNKNOWN;   /* not master */
-    /* Device identities used by the PPS-by-parent_id selection (Finding 1). */
+    /* Device identities used by the PPS-by-parent_id selection. */
     st->pps_dpll_device_id = 2;
     st->eec_dpll_device_id = 1;
     strncpy(g_test_label, pkg, sizeof(g_test_label)-1);
@@ -229,7 +229,7 @@ int main(void) {
                st.pin_states[src].pps_state); fails++;
     } else printf("PASS case3: serialized hardware CONNECTED\n");
 
-    /* CASE 4 — Finding 1: pin parented by BOTH engines, EEC entry sorts FIRST
+    /* CASE 4 — pin parented by BOTH engines, EEC entry sorts FIRST
      * (index 0, permanently DISCONNECTED), PPS entry second (SELECTABLE).
      * Index-based selection would publish the EEC's DISCONNECTED; selection by
      * parent_id must pick the PPS device -> pps_state SELECTABLE. */
@@ -253,7 +253,7 @@ int main(void) {
                st.pin_states[src].pps_state); fails++;
     } else printf("PASS case5: dual-parent PPS-first — chose PPS by parent_id (SELECTABLE)\n");
 
-    /* CASE 6 — Finding 2: a PTP pin that settles DISCONNECTED -> SELECTABLE with
+    /* CASE 6 — a PTP pin that settles DISCONNECTED -> SELECTABLE with
      * no master/lock transition must trigger exactly one status.json write so
      * the file converges instead of latching the transient value. */
     seed_one_pin(&st, "SDP0_REF0N", "REF0N", 7);
