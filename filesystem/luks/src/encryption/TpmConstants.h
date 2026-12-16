@@ -61,6 +61,17 @@ static const int TPM_RETRY_DELAY_SECS = 2;
 // TCTI for the tpm2-abrmd resource manager
 static const char* const TPM_TCTI = "tabrmd:";
 
+// TPM device node. luks-fs-mgr checks it before any contact with the
+// resource manager, so a host without a TPM never waits for it.
+static const char* const TPM_DEVICE_NODE = "/dev/tpm0";
+
+// How long a host recorded as "TPM" waits for the device node, and how
+// often it polls. The wait makes no contact with the resource
+// manager or the system bus. The value is to be tuned after boot-timing
+// measurements.
+static const int TPM_DEVICE_WAIT_SECS = 30;
+static const int TPM_DEVICE_POLLS_PER_SEC = 2;
+
 // Shared platform owner-auth file. Created by platform provisioning;
 // luks-fs-mgr only reads it.
 static const char* const TPM_OWNER_AUTH_FILE =

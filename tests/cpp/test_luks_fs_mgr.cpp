@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <cstdio>
 #include "../../filesystem/luks/src/encryption/PassphraseGenerator.h"
+#include "../../filesystem/luks/src/encryption/TpmConstants.h"
 
 /* Forward declarations of functions from luks-fs-mgr.cpp */
 extern int checkVaultSize(const char *vaultSize);
@@ -106,6 +107,7 @@ extern "C" const char *mock_get_last_system_cmd();
 extern "C" const char *mock_get_last_syslog_msg();
 extern "C" int mock_get_last_syslog_priority();
 extern "C" int mock_get_syslog_count();
+extern "C" int mock_get_syslog_count_at(int priority);
 extern "C" const char *mock_get_last_popen_input();
 extern "C" size_t mock_get_last_popen_input_len();
 
@@ -2821,8 +2823,444 @@ void test_initialVolCreate_existing_vault_nothing_known_uses_config_size() {
     remove(created);
 }
 
+
+/* ── TPM selection: passPhraseType() and its helpers ── */
+
+extern const char *tpmDeviceNode;
+extern const char *ownerAuthFile;
+extern int tpmDeviceWaitSecs;
+extern void (*tpmWaitPause)();
+extern PassphraseMechanism lastSelectedMechanism;
+extern bool passPhraseType(PassphraseMechanism &mechanism);
+extern std::string getPassPhraseType();
+extern std::string readRecordedPassphraseType();
+extern bool waitForTpmDeviceNode(int waitSecs);
+
+static int sel_pauses = 0;
+static int sel_appear_after = -1;
+static std::string sel_appear_path;
+
+/* Replaces the pause between polls: counts it, and can make the device
+   node appear after a number of pauses. No real waiting. */
+static void sel_pause() {
+    sel_pauses++;
+    if (sel_appear_after >= 0 && sel_pauses == sel_appear_after) {
+        std::ofstream f(sel_appear_path);
+        f << "tpm";
+    }
+}
+
+static std::string sel_tmp_path(const char *tag) {
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/luks_sel_%s_XXXXXX", tag);
+    int fd = mkstemp(path);
+    if (fd >= 0)
+        close(fd);
+    unlink(path);                    /* a unique name, file absent */
+    return path;
+}
+
+static void sel_write(const std::string &path, const std::string &content) {
+    std::ofstream f(path);
+    f << content;
+}
+
+static std::string sel_read(const std::string &path) {
+    std::ifstream f(path);
+    return std::string((std::istreambuf_iterator<char>(f)),
+                       std::istreambuf_iterator<char>());
+}
+
+static std::string sel_created_json(const char *type) {
+    std::string t = type ? std::string(",\"PASSPHRASE_TYPE\":\"") + type + "\""
+                         : "";
+    return "{\"luksvolumes\":[{\"VAULT_FILE\":\"/var/luks/stx/v.img\","
+           "\"VAULT_SIZE\":\"256M\",\"VOL_NAME\":\"luks_vol\","
+           "\"MOUNT_PATH\":\"/var/luks/stx/luks_fs\"" + t + "}]}";
+}
+
+/* Points the selection inputs at temporary paths for one test and puts
+   them back afterwards. The device node, the owner-auth file and
+   created_luks.json all start absent. */
+struct SelFix {
+    std::string node, auth, created;
+    const char *savedNode, *savedAuth, *savedCreated;
+    int savedWait;
+    void (*savedPause)();
+    PassphraseMechanism savedMech;
+    SelFix() {
+        reset_mocks();
+        node = sel_tmp_path("node");
+        auth = sel_tmp_path("auth");
+        created = sel_tmp_path("created");
+        savedNode = tpmDeviceNode;
+        savedAuth = ownerAuthFile;
+        savedCreated = createdConfigFile;
+        savedWait = tpmDeviceWaitSecs;
+        savedPause = tpmWaitPause;
+        savedMech = lastSelectedMechanism;
+        tpmDeviceNode = node.c_str();
+        ownerAuthFile = auth.c_str();
+        createdConfigFile = created.c_str();
+        tpmDeviceWaitSecs = TPM_DEVICE_WAIT_SECS;
+        tpmWaitPause = sel_pause;
+        sel_pauses = 0;
+        sel_appear_after = -1;
+        sel_appear_path = node;
+        lastSelectedMechanism = HWID_SystemUUID;
+    }
+    ~SelFix() {
+        tpmDeviceNode = savedNode;
+        ownerAuthFile = savedAuth;
+        createdConfigFile = savedCreated;
+        tpmDeviceWaitSecs = savedWait;
+        tpmWaitPause = savedPause;
+        lastSelectedMechanism = savedMech;
+        unlink(node.c_str());
+        unlink(auth.c_str());
+        unlink(created.c_str());
+        reset_mocks();
+    }
+    void device() { sel_write(node, "tpm"); }
+    void ownerAuth() {
+        sel_write(auth, "0123456789abcdef0123456789abcdef");
+        chmod(auth.c_str(), 0400);
+    }
+    void recorded(const char *type) {
+        sel_write(created, sel_created_json(type));
+    }
+    /* detectTPM() succeeds: tpm2_getcap exits 0 */
+    void tpmResponds() {
+        set_env("MOCK_POPEN_SEQ", "TPM2_PT_FAMILY_INDICATOR\n");
+        set_env("MOCK_PCLOSE_RC", "0");
+    }
+};
+
+void test_select_no_vault_device_absent_is_hwid_without_waiting() {
+    SelFix f;
+    f.ownerAuth();                      /* even with the file present */
+    PassphraseMechanism m = TPM_EncryptedFile;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, HWID_SystemUUID);
+    ASSERT_EQ(getPassPhraseType(), std::string("HWID_V2"));
+    ASSERT_EQ(sel_pauses, 0);                          /* no wait */
+    ASSERT_EQ(mock_get_popen_count(), 0);   /* resource manager not asked */
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_INFO);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "is absent");
+}
+
+void test_select_device_present_owner_auth_absent_is_hwid() {
+    SelFix f;
+    f.device();
+    PassphraseMechanism m = TPM_EncryptedFile;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, HWID_SystemUUID);
+    ASSERT_EQ(mock_get_popen_count(), 0);   /* TPM not touched at all */
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_INFO);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "owner-auth file");
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "is absent");
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "provisioning");
+    /* the normal state of a host until provisioning: this one INFO line
+       is the only message, so no warning is logged */
+    ASSERT_EQ(mock_get_syslog_count(), 1);
+}
+
+void test_select_owner_auth_unusable_is_hwid() {
+    SelFix f;
+    f.device();
+    sel_write(f.auth, "");                              /* empty */
+    PassphraseMechanism m = TPM_EncryptedFile;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, HWID_SystemUUID);
+    ASSERT_EQ(mock_get_popen_count(), 0);
+    /* a file that exists but cannot be used is worth a warning */
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_WARNING);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "cannot be used");
+    unlink(f.auth.c_str());
+    ASSERT_EQ(mkdir(f.auth.c_str(), 0700), 0);          /* not a file */
+    m = TPM_EncryptedFile;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, HWID_SystemUUID);
+    ASSERT_EQ(mock_get_popen_count(), 0);
+    rmdir(f.auth.c_str());
+}
+
+void test_select_tpm_when_device_owner_auth_and_resource_manager_ok() {
+    SelFix f;
+    f.device();
+    f.ownerAuth();
+    f.tpmResponds();
+    PassphraseMechanism m = HWID_SystemUUID;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, TPM_EncryptedFile);
+    ASSERT_EQ(getPassPhraseType(), std::string("TPM"));
+    ASSERT_EQ(mock_get_popen_count(), 1);
+    ASSERT_STR_CONTAINS(mock_get_last_popen_cmd(),
+                        "timeout 10s tpm2_getcap properties-fixed "
+                        "-T tabrmd:");
+    ASSERT_EQ(sel_pauses, 0);
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_INFO);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(),
+                        "Selected the TPM passphrase");
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "responded");
+}
+
+void test_select_hwid_when_resource_manager_does_not_respond() {
+    /* timeout, tool missing, tool error, killed: all fall back to HWID_V2 */
+    const char *rcs[] = { "31744", "32512", "256", "9" };
+    for (size_t i = 0; i < sizeof(rcs) / sizeof(rcs[0]); ++i) {
+        SelFix f;
+        f.device();
+        f.ownerAuth();
+        set_env("MOCK_POPEN_SEQ", "ERROR: no connection\n");
+        set_env("MOCK_PCLOSE_RC", rcs[i]);
+        PassphraseMechanism m = TPM_EncryptedFile;
+        ASSERT_TRUE(passPhraseType(m));
+        ASSERT_EQ(m, HWID_SystemUUID);
+        ASSERT_EQ(getPassPhraseType(), std::string("HWID_V2"));
+        ASSERT_EQ(mock_get_popen_count(), 1);
+        ASSERT_EQ(mock_get_last_syslog_priority(), LOG_INFO);
+        ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "did not respond");
+    }
+    SelFix f;                                  /* popen itself fails */
+    f.device();
+    f.ownerAuth();
+    set_env("MOCK_POPEN_NULL", "1");
+    PassphraseMechanism m = TPM_EncryptedFile;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, HWID_SystemUUID);
+}
+
+void test_select_recorded_hwid_types_still_select_tpm_when_available() {
+    /* The type is not rewritten here; migration is decided later. */
+    const char *types[] = { "HWID", "HWID_V2" };
+    for (size_t i = 0; i < 2; ++i) {
+        SelFix f;
+        f.device();
+        f.ownerAuth();
+        f.tpmResponds();
+        f.recorded(types[i]);
+        std::string before = sel_read(f.created);
+        PassphraseMechanism m = HWID_SystemUUID;
+        ASSERT_TRUE(passPhraseType(m));
+        ASSERT_EQ(m, TPM_EncryptedFile);
+        ASSERT_EQ(sel_read(f.created), before);
+    }
+}
+
+void test_select_recorded_hwid_without_device_stays_hwid() {
+    SelFix f;
+    f.ownerAuth();
+    f.recorded("HWID_V2");
+    PassphraseMechanism m = TPM_EncryptedFile;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, HWID_SystemUUID);
+    ASSERT_EQ(sel_pauses, 0);
+    ASSERT_EQ(mock_get_popen_count(), 0);
+}
+
+void test_select_unrecognized_type_does_not_consider_tpm() {
+    SelFix f;
+    f.device();
+    f.ownerAuth();
+    f.tpmResponds();
+    f.recorded("SOMETHING_ELSE");
+    PassphraseMechanism m = TPM_EncryptedFile;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, HWID_SystemUUID);
+    ASSERT_EQ(mock_get_popen_count(), 0);
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_WARNING);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "Unrecognized");
+}
+
+void test_select_recorded_tpm_goes_straight_to_the_tpm_path() {
+    SelFix f;
+    f.device();                       /* no owner-auth file, no detection */
+    f.recorded("TPM");
+    std::string before = sel_read(f.created);
+    PassphraseMechanism m = HWID_SystemUUID;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, TPM_EncryptedFile);
+    ASSERT_EQ(mock_get_popen_count(), 0);   /* detectTPM() not run */
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_EQ(sel_pauses, 0);
+    ASSERT_EQ(sel_read(f.created), before);             /* not rewritten */
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "PASSPHRASE_TYPE is TPM");
+}
+
+void test_select_recorded_tpm_device_missing_times_out_with_crit() {
+    SelFix f;
+    f.ownerAuth();
+    f.recorded("TPM");
+    tpmDeviceWaitSecs = 3;
+    std::string before = sel_read(f.created);
+    PassphraseMechanism m = HWID_SystemUUID;
+    ASSERT_FALSE(passPhraseType(m));
+    ASSERT_EQ(sel_pauses, 3 * TPM_DEVICE_POLLS_PER_SEC);  /* the whole wait */
+    ASSERT_EQ(mock_get_popen_count(), 0);        /* no TPM or bus contact */
+    ASSERT_EQ(mock_get_system_count(), 0);  /* no cryptsetup, no recoverVault */
+    ASSERT_EQ(sel_read(f.created), before);   /* type and vault unchanged */
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_CRIT);
+    const char *msg = mock_get_last_syslog_msg();
+    ASSERT_STR_CONTAINS(msg, f.node.c_str());
+    ASSERT_STR_CONTAINS(msg, "3 seconds");
+    ASSERT_STR_CONTAINS(msg, "intact");
+    ASSERT_STR_CONTAINS(msg, "BIOS");
+    ASSERT_STR_CONTAINS(msg, "tpm_tis");
+    ASSERT_STR_CONTAINS(msg, "tpm_crb");
+    ASSERT_STR_CONTAINS(msg, "restart luks-fs-mgr");
+    ASSERT_TRUE(strcasestr(msg, "reinstall") == NULL);
+}
+
+void test_select_recorded_tpm_device_appears_during_the_wait() {
+    SelFix f;
+    f.recorded("TPM");
+    sel_appear_after = 3;
+    PassphraseMechanism m = HWID_SystemUUID;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, TPM_EncryptedFile);
+    ASSERT_EQ(sel_pauses, 3);
+    ASSERT_EQ(mock_get_popen_count(), 0);
+    ASSERT_EQ(getPassPhraseType(), std::string("TPM"));
+}
+
+void test_waitForTpmDeviceNode_bounds() {
+    SelFix f;
+    ASSERT_FALSE(waitForTpmDeviceNode(0));
+    ASSERT_EQ(sel_pauses, 0);                     /* one check, no pause */
+    ASSERT_FALSE(waitForTpmDeviceNode(2));
+    ASSERT_EQ(sel_pauses, 2 * TPM_DEVICE_POLLS_PER_SEC);
+    f.device();
+    sel_pauses = 0;
+    ASSERT_TRUE(waitForTpmDeviceNode(30));
+    ASSERT_EQ(sel_pauses, 0);                     /* present at once */
+}
+
+/* A pause that also requests a stop, as SIGTERM does. */
+static void sel_pause_then_stop() {
+    sel_pauses++;
+    exitFlag.store(true);
+}
+
+void test_select_recorded_tpm_wait_ends_on_a_stop_request() {
+    SelFix f;
+    f.recorded("TPM");                          /* device absent */
+    tpmWaitPause = sel_pause_then_stop;
+    exitFlag.store(false);
+    PassphraseMechanism m = HWID_SystemUUID;
+    ASSERT_FALSE(passPhraseType(m));
+    ASSERT_EQ(sel_pauses, 1);                   /* not the full 30 s */
+    ASSERT_EQ(mock_get_syslog_count_at(LOG_CRIT), 0);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "Stop requested");
+    ASSERT_EQ(mock_get_popen_count(), 0);
+    exitFlag.store(false);
+}
+
+extern bool holdBackTpmSelection(PassphraseMechanism &mechanism);
+
+void test_holdBack_tpm_selection_keeps_hwid_until_wired() {
+    /* a host not yet on TPM that selects the TPM keeps HWID_V2 */
+    SelFix f;
+    f.device();
+    f.ownerAuth();
+    f.tpmResponds();
+    PassphraseMechanism m = HWID_SystemUUID;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, TPM_EncryptedFile);
+    mock_reset_counts();
+    ASSERT_TRUE(holdBackTpmSelection(m));
+    ASSERT_EQ(m, HWID_SystemUUID);
+    ASSERT_EQ(getPassPhraseType(), std::string("HWID_V2"));
+    ASSERT_EQ(mock_get_popen_count(), 0);       /* nothing sealed */
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "using the HWID_V2");
+}
+
+void test_holdBack_tpm_selection_recorded_tpm_exits() {
+    SelFix f;
+    f.device();
+    f.recorded("TPM");
+    const std::string before = sel_read(f.created);
+    PassphraseMechanism m = HWID_SystemUUID;
+    ASSERT_TRUE(passPhraseType(m));
+    mock_reset_counts();
+    ASSERT_FALSE(holdBackTpmSelection(m));
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_CRIT);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "intact");
+    ASSERT_EQ(mock_get_popen_count(), 0);
+    ASSERT_EQ(mock_get_system_count(), 0);
+    ASSERT_EQ(sel_read(f.created), before);
+}
+
+void test_holdBack_hwid_selection_unchanged() {
+    SelFix f;
+    PassphraseMechanism m = HWID_SystemUUID;
+    ASSERT_TRUE(passPhraseType(m));
+    mock_reset_counts();
+    ASSERT_TRUE(holdBackTpmSelection(m));
+    ASSERT_EQ(m, HWID_SystemUUID);
+    ASSERT_EQ(mock_get_syslog_count(), 0);
+}
+
+void test_readRecordedPassphraseType_cases() {
+    SelFix f;
+    ASSERT_EQ(readRecordedPassphraseType(), std::string(""));  /* no file */
+    f.recorded(nullptr);
+    ASSERT_EQ(readRecordedPassphraseType(), std::string(""));  /* no field */
+    f.recorded("TPM");
+    std::string t = readRecordedPassphraseType();
+    ASSERT_EQ(t, std::string("TPM"));           /* copy outlives the JSON */
+    f.recorded("HWID_V2");
+    ASSERT_EQ(readRecordedPassphraseType(), std::string("HWID_V2"));
+    sel_write(f.created, "{ not json");
+    ASSERT_EQ(readRecordedPassphraseType(), std::string(""));
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_WARNING);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "not yet on TPM");
+}
+
+void test_getPassPhraseType_follows_the_last_selection() {
+    SelFix f;
+    ASSERT_EQ(getPassPhraseType(), std::string("HWID_V2"));
+    f.device();
+    f.ownerAuth();
+    f.tpmResponds();
+    PassphraseMechanism m = HWID_SystemUUID;
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(getPassPhraseType(), std::string("TPM"));
+    unlink(f.node.c_str());                         /* the next boot: no TPM */
+    ASSERT_TRUE(passPhraseType(m));
+    ASSERT_EQ(m, HWID_SystemUUID);
+    ASSERT_EQ(getPassPhraseType(), std::string("HWID_V2"));
+}
+
+void test_luks_main_tpm_host_without_device_exits_and_leaves_vault() {
+    SelFix f;
+    f.recorded("TPM");
+    tpmDeviceWaitSecs = 1;
+    std::string pid = sel_tmp_path("pid");
+    const char *savedPid = pidFileName;
+    pidFileName = pid.c_str();
+    set_env("MOCK_POPEN_SEQ", "personality => controller\n");
+    set_env("MOCK_PCLOSE_RC", "0");
+    set_env("MOCK_SYSTEM_RC", "0");
+    exitFlag.store(false);
+    int rc = luks_main();
+    ASSERT_EQ(rc, 1);
+    ASSERT_EQ(mock_get_popen_count(), 1);          /* the personality only */
+    ASSERT_EQ(mock_get_system_count(), 0);       /* no cryptsetup, mount, rsync */
+    ASSERT_EQ(mock_get_last_syslog_priority(), LOG_CRIT);
+    ASSERT_STR_CONTAINS(mock_get_last_syslog_msg(), "tpm_tis");
+    exitFlag.store(false);
+    pidFileName = savedPid;
+    unlink(pid.c_str());
+}
+
 int main() {
     std::cout << "=== luks-fs-mgr.cpp Unit Tests ===" << std::endl;
+
+    /* No test depends on the TPM device of the host it runs on. */
+    tpmDeviceNode = "/tmp/luks_test_no_tpm0_node";
 
     /* Pure logic tests */
     std::cout << "\n[checkVaultSize]" << std::endl;
@@ -3070,6 +3508,27 @@ int main() {
     RUN_TEST(test_handleLegacyMigration_unknown_type);
     RUN_TEST(test_handleLegacyMigration_nonrc2_error);
     RUN_TEST(test_monitorLUKSVolume_empty_volume_name);
+
+    std::cout << "\n[passPhraseType: TPM selection]" << std::endl;
+    RUN_TEST(test_select_no_vault_device_absent_is_hwid_without_waiting);
+    RUN_TEST(test_select_device_present_owner_auth_absent_is_hwid);
+    RUN_TEST(test_select_owner_auth_unusable_is_hwid);
+    RUN_TEST(test_select_tpm_when_device_owner_auth_and_resource_manager_ok);
+    RUN_TEST(test_select_hwid_when_resource_manager_does_not_respond);
+    RUN_TEST(test_select_recorded_hwid_types_still_select_tpm_when_available);
+    RUN_TEST(test_select_recorded_hwid_without_device_stays_hwid);
+    RUN_TEST(test_select_unrecognized_type_does_not_consider_tpm);
+    RUN_TEST(test_select_recorded_tpm_goes_straight_to_the_tpm_path);
+    RUN_TEST(test_select_recorded_tpm_device_missing_times_out_with_crit);
+    RUN_TEST(test_select_recorded_tpm_device_appears_during_the_wait);
+    RUN_TEST(test_waitForTpmDeviceNode_bounds);
+    RUN_TEST(test_select_recorded_tpm_wait_ends_on_a_stop_request);
+    RUN_TEST(test_holdBack_tpm_selection_keeps_hwid_until_wired);
+    RUN_TEST(test_holdBack_tpm_selection_recorded_tpm_exits);
+    RUN_TEST(test_holdBack_hwid_selection_unchanged);
+    RUN_TEST(test_readRecordedPassphraseType_cases);
+    RUN_TEST(test_getPassPhraseType_follows_the_last_selection);
+    RUN_TEST(test_luks_main_tpm_host_without_device_exits_and_leaves_vault);
 
     std::cout << "\n=== luks-fs-mgr Test Results ===" << std::endl;
     std::cout << "Tests run:    " << tests_run << std::endl;
