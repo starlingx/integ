@@ -148,3 +148,6 @@ enable lvm-snapshot-restore.service
 
 # boot counter reset service
 enable reset-boot-counter.service
+
+# local factory restore re-arm service
+enable restage-local-factory-restore.service
