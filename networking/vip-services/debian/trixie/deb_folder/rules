@@ -1,0 +1,39 @@
+#!/usr/bin/make -f
+# export DH_VERBOSE = 1
+
+DEBIAN_DESTDIR := $(CURDIR)/debian/tmp
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	@echo "Nothing to build (bash helper)"
+
+override_dh_auto_install:
+	# Native VIP helper (SM-driven; not a user command -> package-private path)
+	install -d -m 755 $(DEBIAN_DESTDIR)/usr/lib/vip
+	install -p -D -m 755 scripts/vip-helper \
+		$(DEBIAN_DESTDIR)/usr/lib/vip/vip-helper
+
+	# Templated systemd unit (WR convention: /etc/systemd/system; no [Install])
+	install -d -m 755 $(DEBIAN_DESTDIR)/etc/systemd/system
+	install -p -D -m 644 systemd/vip@.service \
+		$(DEBIAN_DESTDIR)/etc/systemd/system/vip@.service
+
+	# SM audit (monitor) unit, run via systemctl restart by SM
+	install -p -D -m 644 systemd/vip-monitor@.service \
+		$(DEBIAN_DESTDIR)/etc/systemd/system/vip-monitor@.service
+
+	dh_install
+
+override_dh_auto_test:
+	@echo "Skipping tests"
+
+# IMPORTANT: there is intentionally NO override_dh_installsystemd.
+# vip@.service is a TEMPLATE unit with no [Install] section. SM alone owns its
+# lifecycle; the unit must never be enabled or boot-started. Auto-raising a VIP
+# on a standby controller would create a duplicate IP / split-brain.
+
+# Per-instance env files (/etc/default/vip-services/<instance>) are written by Puppet
+# (platform::sm); the package only ships the empty directory via
+# vip-services.dirs.

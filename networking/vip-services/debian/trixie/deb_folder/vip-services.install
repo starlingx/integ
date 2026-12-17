@@ -1,0 +1,3 @@
+usr/lib/vip/vip-helper
+etc/systemd/system/vip@.service
+etc/systemd/system/vip-monitor@.service

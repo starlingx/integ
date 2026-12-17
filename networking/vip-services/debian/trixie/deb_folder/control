@@ -1,0 +1,20 @@
+Source: vip-services
+Section: net
+Priority: optional
+Maintainer: StarlingX Developers <starlingx-discuss@lists.starlingx.io>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.5.1
+Homepage: https://www.starlingx.io
+
+Package: vip-services
+Architecture: all
+Depends:
+ ${misc:Depends},
+ sm,
+ iproute2
+Description: StarlingX SM-managed floating IP (VIP) systemd service
+ Templated systemd unit and native helper used by Service Management (SM) to
+ raise and lower the platform floating IPs (VIPs), replacing the OCF IPaddr2
+ resource agent. The unit (vip@.service) is a static template with no [Install]
+ section: SM alone owns its lifecycle and it must never be enabled or started at
+ boot.

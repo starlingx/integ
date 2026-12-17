@@ -1,0 +1,20 @@
+# SM-managed floating IP - templated systemd unit.
+#
+# One template serves every IP VIP instance; %i is the service/instance name
+# (e.g. admin-ipv4). SM dispatches `systemctl <verb> vip@<svc>.service` and
+# systemd instantiates this template with %i=<svc>.
+#
+# Static unit: there is intentionally NO [Install] section. The unit must never
+# auto-start at boot - SM alone decides when a VIP is raised; auto-raising on a
+# standby controller would create a duplicate IP / split-brain.
+[Unit]
+Description=SM-managed floating IP %i
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/vip-services/%i
+ExecStart=/usr/lib/vip/vip-helper start
+ExecStop=/usr/lib/vip/vip-helper stop
+ExecStopPost=/usr/lib/vip/vip-helper stop
+Restart=no

@@ -1,0 +1,16 @@
+# SM audit check for a floating IP - templated oneshot systemd unit.
+#
+# SM runs `systemctl restart vip-monitor@<svc>.service` for the audit-enabled
+# and audit-disabled actions (sysd-template, command 'monitor'). SM maps the
+# exit status of that `systemctl restart`: 0 = VIP running (enabled-active),
+# non-zero = not running (disabled). A non-zero exit of the helper makes this
+# unit fail, so do NOT set SuccessExitStatus here.
+#
+# Static unit: there is intentionally NO [Install] section.
+[Unit]
+Description=SM audit for floating IP %i
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+ExecStart=/usr/lib/vip/vip-helper monitor %i

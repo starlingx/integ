@@ -306,6 +306,9 @@ slapd-ppm
 #ovs-access-monitor
 ovs-access-monitor
 
+#vip-services
+vip-services
+
 #parted
 #libparted-dev  # not used
 libparted-fs-resize0t64
