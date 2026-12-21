@@ -7,9 +7,11 @@
  * RapidCheck property tests for the TPM passphrase support in
  * PassphraseGenerator.cpp.
  *
- *   Property 1: TPM Detection Determines Correct Mechanism
- *               (Requirements 1.1, 1.2, 1.3)
- *   Property 3: Passphrase Length Invariant (Requirements 2.1, 6.3)
+ *   - TPM detection: detectTPM() is true iff the resource manager
+ *     responds within its bound
+ *   - Passphrase length: the random passphrase has the exact size
+ *   - Bounded unseal retry: at most 3 attempts, an owner-auth rejection
+ *     is not retried, and a final failure is logged at LOG_CRIT
  *
  * Linked directly with mock_system.o, which replaces popen() and pclose()
  * so no real command runs. Built and run by run_cpp_tests.sh only when
@@ -20,22 +22,33 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
+#include <fcntl.h>
+#include <unistd.h>
 #include "../../filesystem/luks/src/encryption/PassphraseGenerator.h"
 #include "../../filesystem/luks/src/encryption/TpmConstants.h"
 
 extern "C" void mock_reset_counts();
 extern "C" const char *mock_get_last_popen_cmd();
+extern "C" int mock_get_popen_count();
+extern "C" int mock_get_system_count();
+extern "C" int mock_get_sleep_count();
+extern "C" int mock_get_syslog_count_at(int priority);
 
 class TPMPassphraseGeneratorTestAccess {
  public:
     static bool random(TPMPassphraseGenerator &g, std::string &b, int n) {
         return g.generateRandomBytes(b, n);
     }
+    static void setAuthFile(TPMPassphraseGenerator &g, const std::string &p) {
+        g.ownerAuthFile_ = p;
+    }
 };
 
 static void reset_env() {
     unsetenv("MOCK_POPEN_NULL");
     unsetenv("MOCK_POPEN_SEQ");
+    unsetenv("MOCK_POPEN_STDERR_SEQ");
     unsetenv("MOCK_POPEN_DATA");
     unsetenv("MOCK_PCLOSE_SEQ");
     unsetenv("MOCK_PCLOSE_RC");
@@ -74,7 +87,7 @@ static rc::Gen<TpmProbeResult> genProbeResult() {
 
 static bool property1_detection() {
     return rc::check(
-        "Property 1: detectTPM() is true iff the resource manager responds",
+        "TPM detection: detectTPM() is true iff the resource manager responds",
         [] {
             TpmProbeResult r = *genProbeResult();
             reset_env();
@@ -103,7 +116,7 @@ static bool property1_detection() {
 
 static bool property3_length() {
     bool fixed = rc::check(
-        "Property 3: generateRandomBytes() gives exactly 32 bytes",
+        "Passphrase length: generateRandomBytes() gives exactly 32 bytes",
         [] {
             TPMPassphraseGenerator g;
             std::string bytes = *rc::gen::arbitrary<std::string>();
@@ -113,7 +126,8 @@ static bool property3_length() {
                       static_cast<size_t>(TPM_PASSPHRASE_SIZE));
         });
     bool any = rc::check(
-        "Property 3: generateRandomBytes() gives exactly the bytes asked for",
+        "Passphrase length: generateRandomBytes() gives exactly the bytes "
+        "asked for",
         [] {
             int count = *rc::gen::inRange(1, 4097);
             TPMPassphraseGenerator g;
@@ -125,11 +139,144 @@ static bool property3_length() {
     return fixed && any;
 }
 
+// One simulated result of "timeout 5s tpm2_nvread ...".
+enum class ReadKind { Ok, Timeout, AuthRejection, OtherCode, NoCode };
+struct NvReadResult {
+    ReadKind kind;
+    uint32_t code;      // response code for AuthRejection / OtherCode
+};
+
+static rc::Gen<NvReadResult> genReadResult() {
+    // An owner-auth rejection: BAD_AUTH or AUTH_FAIL with any parameter
+    // bit and handle/session number.
+    rc::Gen<uint32_t> rejection = rc::gen::apply(
+        [](bool badAuth, bool pbit, uint32_t n) {
+            return 0x080u | (badAuth ? 0x022u : 0x00Eu) | (pbit ? 0x040u : 0u) |
+                   ((n & 0xFu) << 8);
+        },
+        rc::gen::arbitrary<bool>(), rc::gen::arbitrary<bool>(),
+        rc::gen::inRange<uint32_t>(0, 16));
+    // Any other code: from a software layer, format-zero, or another
+    // format-one number (lockout 0x921, ...).
+    rc::Gen<uint32_t> other = rc::gen::oneOf(
+        rc::gen::map(rc::gen::inRange<uint32_t>(1, 0x100),
+                     [](uint32_t layer) { return (layer << 16) | 0x0Eu; }),
+        rc::gen::inRange<uint32_t>(1, 0x80),
+        rc::gen::suchThat(rc::gen::inRange<uint32_t>(0x80, 0x1000),
+                          [](uint32_t c) {
+                              uint32_t n = c & 0x3Fu;
+                              return (c & 0x80u) && n != 0x22u && n != 0x0Eu;
+                          }));
+    return rc::gen::oneOf(
+        rc::gen::just(NvReadResult{ReadKind::Ok, 0}),
+        rc::gen::just(NvReadResult{ReadKind::Timeout, 0}),
+        rc::gen::just(NvReadResult{ReadKind::NoCode, 0}),
+        rc::gen::map(rejection, [](uint32_t c) {
+            return NvReadResult{ReadKind::AuthRejection, c}; }),
+        rc::gen::map(other, [](uint32_t c) {
+            return NvReadResult{ReadKind::OtherCode, c}; }));
+}
+
+static std::string hexCode(uint32_t c) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "0x%X", c);
+    return buf;
+}
+
+static bool property6_retry() {
+    // Owner-auth file in the platform format (32 hex characters).
+    char path[] = "/tmp/tpm_props_auth.XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0)
+        return false;
+    (void)!write(fd, "0123456789abcdef0123456789abcdef", 32);
+    close(fd);
+    const std::string authFile = path;
+    const std::string nvData(TPM_NV_SIZE, 'A');
+
+    bool ok = rc::check(
+        "Bounded unseal retry: at most 3 attempts, never retries an "
+        "owner-auth rejection and ends in LOG_CRIT without recoverVault",
+        [&] {
+            std::vector<NvReadResult> results =
+                *rc::gen::container<std::vector<NvReadResult>>(
+                    TPM_MAX_RETRIES, genReadResult());
+            std::string outs, rcs;
+            for (size_t i = 0; i < results.size(); ++i) {
+                const NvReadResult &r = results[i];
+                std::string out;
+                int status = 0;
+                switch (r.kind) {
+                case ReadKind::Ok:
+                    out = nvData;
+                    status = 0;
+                    break;
+                case ReadKind::Timeout:
+                    out = "\n";
+                    status = 124 << 8;
+                    break;
+                case ReadKind::NoCode:
+                    out = "ERROR: Unable to run tpm2_nvread\n";
+                    status = 1 << 8;
+                    break;
+                default:
+                    out = "ERROR: Esys_NV_Read(" + hexCode(r.code) +
+                          ") - tpm:x\n";
+                    status = 1 << 8;
+                    break;
+                }
+                outs += (i ? "|" : "") + out;
+                rcs += (i ? "," : "") + std::to_string(status);
+            }
+            reset_env();
+            setenv("MOCK_POPEN_SEQ", outs.c_str(), 1);
+            setenv("MOCK_PCLOSE_SEQ", rcs.c_str(), 1);
+
+            // Expected: stop at the first success or rejection, else
+            // after TPM_MAX_RETRIES attempts.
+            int attempts = 0;
+            UnsealResult expect = UnsealResult::TpmFailure;
+            for (size_t i = 0; i < results.size(); ++i) {
+                attempts++;
+                if (results[i].kind == ReadKind::Ok) {
+                    expect = UnsealResult::Unsealed;
+                    break;
+                }
+                if (results[i].kind == ReadKind::AuthRejection) {
+                    expect = UnsealResult::OwnerAuthRejected;
+                    break;
+                }
+            }
+
+            TPMPassphraseGenerator g;
+            TPMPassphraseGeneratorTestAccess::setAuthFile(g, authFile);
+            std::string p;
+            bool got = g.unsealPassphrase(p);
+
+            RC_ASSERT(got == (expect == UnsealResult::Unsealed));
+            RC_ASSERT(g.lastUnsealResult() == expect);
+            RC_ASSERT(mock_get_popen_count() == attempts);
+            RC_ASSERT(mock_get_popen_count() <= TPM_MAX_RETRIES);
+            RC_ASSERT(mock_get_sleep_count() == attempts - 1);
+            bool passphraseOk = got ? (p == nvData) : p.empty();
+            RC_ASSERT(passphraseOk);
+            // LOG_CRIT only after the last attempt of a generic failure.
+            RC_ASSERT(mock_get_syslog_count_at(2) ==
+                      (expect == UnsealResult::TpmFailure ? 1 : 0));
+            // Nothing else runs: no cryptsetup, so no recoverVault.
+            RC_ASSERT(mock_get_system_count() == 0);
+        });
+    unlink(path);
+    return ok;
+}
+
 int main() {
     int failed = 0;
     if (!property1_detection())
         failed++;
     if (!property3_length())
+        failed++;
+    if (!property6_retry())
         failed++;
     reset_env();
 

@@ -87,9 +87,10 @@ void test_tpm_runs() {
     auto g = PassphraseGeneratorFactory::createPassphraseGenerator(TPM_EncryptedFile);
     std::string p;
     bool r = g->generatePassphrase(p);
-    /* TPM is a stub - returns true (implicit cast from string literal)
-       but does not populate passphrase */
-    ASSERT_TRUE(r == true);
+    /* No owner-auth file on the test host: nothing is sealed and the TPM
+       is not contacted */
+    ASSERT_TRUE(r == false);
+    ASSERT_TRUE(p.empty());
 }
 
 // ── Error path tests (run with LD_PRELOAD=mock_popen.so) ──

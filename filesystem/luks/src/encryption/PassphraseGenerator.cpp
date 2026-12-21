@@ -534,8 +534,8 @@ class SGXPassphraseGenerator : public PassphraseGenerator {
  *              command line.
  *
  * ************************************************************************/
-static string ownerAuthArgs() {
-    return string("-C o -P file:") + TPM_OWNER_AUTH_FILE;
+string TPMPassphraseGenerator::ownerAuthArgs() const {
+    return string("-C o -P file:") + ownerAuthFile_;
 }
 
 /* ***********************************************************************
@@ -624,6 +624,30 @@ static uint32_t tpmResponseCode(const string &output) {
 
 /* ***********************************************************************
  *
+ * Name       : isTpmAuthRejection
+ *
+ * Description: True if a TPM2 response code is an owner-auth rejection
+ *              (a deterministic failure that is not retried): produced by
+ *              the TPM itself (TSS layer bits 23:16 zero), format-one (bit
+ *              7 set) and error number BAD_AUTH (0x22) or AUTH_FAIL (0x0E).
+ *              The parameter bit and the handle/session number are
+ *              ignored, so 0x9A2 and 0x98E count; 0 (no code) and codes
+ *              from other layers with the same low bits (e.g. 0x7000E) do
+ *              not.
+ *
+ * ************************************************************************/
+static bool isTpmAuthRejection(uint32_t rc) {
+    if (rc == 0 || (rc & TSS2_RC_LAYER_MASK) != 0 || (rc >> 24) != 0)
+        return false;
+    if ((rc & TPM_RC_FMT1) == 0)
+        return false;
+    uint32_t number = rc & TPM_RC_FMT1_ERROR_MASK;
+    return number == TPM_RC_BAD_AUTH_NUMBER ||
+           number == TPM_RC_AUTH_FAIL_NUMBER;
+}
+
+/* ***********************************************************************
+ *
  * Name       : parseNvPublic
  *
  * Description: Reads the size and the attribute value from the output of
@@ -694,23 +718,139 @@ static bool parseNvPublic(const string &output, uint32_t &size,
  * Name       : TPMPassphraseGenerator
  *
  * Description: TPM passphrase generator. The class interface is declared
- *              in PassphraseGenerator.h. detectTPM(), generateRandomBytes()
- *              and the NV index operations are implemented; the sealing
- *              and unsealing flows are still stubs that return false.
- *              Nothing in the daemon calls any of them yet.
+ *              in PassphraseGenerator.h: TPM detection, the NV index
+ *              operations, and the sealing (sealNewPassphrase) and
+ *              unsealing (unsealPassphrase) flows. sealPassphrase() is
+ *              still a stub that returns false. Nothing in the daemon
+ *              calls any of them yet.
  *
  *              Every NV command runs through tpm2-abrmd ("-T tabrmd:") and
  *              is bounded by "timeout <TPM_OP_TIMEOUT_SECS>s".
  *
  * ************************************************************************/
+TPMPassphraseGenerator::TPMPassphraseGenerator()
+    : ownerAuthFile_(TPM_OWNER_AUTH_FILE) {}
+
 bool TPMPassphraseGenerator::generatePassphrase(string &shaPhrase) {
-    // Pretend like shaPhrase is used, to avoid getting the
-    // "unused parameter" message from the compiler, which results in
-    // compliation errors due to -Werror.
-    (void)shaPhrase;
-    // Implement TPM-based passphrase generation
-    // Replace this with actual generated passphrase
-    return "tpm_generated_passphrase";
+    // Without the caller's knowledge of the vault, assume one may exist,
+    // so an index of ours is never removed.
+    return sealNewPassphrase(shaPhrase, true);
+}
+
+/* ***********************************************************************
+ *
+ * Name       : ownerAuthReadable
+ *
+ * Description: The owner-auth file is present and readable; the TPM is
+ *              not used without it.
+ *              The tools read it themselves through "-P file:"; the
+ *              content read here is only checked and then cleared.
+ *
+ * ************************************************************************/
+bool TPMPassphraseGenerator::ownerAuthReadable() {
+    string auth;
+    bool ok = readOwnerAuthFromFile(ownerAuthFile_, auth);
+    ::clearSensitiveString(auth);
+    return ok;
+}
+
+/* ***********************************************************************
+ *
+ * Name       : sealNewPassphrase
+ *
+ * Description: Sealing flow: check the NV index once, define
+ *              it, and write 32 new random bytes to it.
+ *              - Absent: define it.
+ *              - Ours and no vault exists: a stale index from before a
+ *                reinstall; remove it and define it again.
+ *              - Ours and a vault may exist: leave it, it may hold the
+ *                passphrase of that vault.
+ *              - Foreign: conflict, left untouched.
+ *              - Unknown: not retried and not touched.
+ *              A define that fails with TPM_RC_NV_DEFINED re-checks the
+ *              index once and is handled as above; it is not retried
+ *              blindly. An index defined here is removed again if the
+ *              write fails. Failures are logged at LOG_ERR with the
+ *              TPM2 response code, and false is returned; the caller is
+ *              to use the HWID_V2 passphrase instead.
+ *
+ * ************************************************************************/
+bool TPMPassphraseGenerator::sealNewPassphrase(string &passphrase,
+                                               bool vaultExists) {
+    ::clearSensitiveString(passphrase);
+    const string idx = string("TPM NV index ") + TPM_NV_INDEX_STR;
+
+    if (!ownerAuthReadable()) {
+        logMsg(LOG_ERR, "Not sealing a TPM passphrase: the owner-auth file " +
+               ownerAuthFile_ + " is absent or unreadable");
+        return false;
+    }
+
+    // Up to two passes: the second only after a define that found the
+    // index already defined.
+    for (int pass = 0; pass < 2; ++pass) {
+        NvIndexState state = checkNVIndex();
+        if (state == NvIndexState::Unknown) {
+            logMsg(LOG_ERR, "Not sealing a TPM passphrase: the state of " +
+                   idx + " is unknown; it is left untouched");
+            return false;
+        }
+        if (state == NvIndexState::Foreign) {
+            logMsg(LOG_ERR, "Not sealing a TPM passphrase: " + idx +
+                   " is in use by something else");
+            return false;
+        }
+        if (state == NvIndexState::Ours) {
+            if (vaultExists) {
+                logMsg(LOG_ERR, "Not sealing a TPM passphrase: " + idx +
+                       " is already defined and a vault may need it; it is"
+                       " left untouched");
+                return false;
+            }
+            logMsg(LOG_INFO, idx + " is left from a previous install;"
+                   " removing it");
+            if (!removeNVIndex()) {
+                logMsg(LOG_ERR, "Not sealing a TPM passphrase: could not"
+                       " remove the stale " + idx + ": " + lastTpmError_);
+                return false;
+            }
+        }
+
+        if (defineNVIndex())
+            break;
+        string reason = lastTpmError_;
+        if (lastTpmRc_ == TPM_RC_NV_DEFINED && pass == 0) {
+            logMsg(LOG_WARNING, idx + " was defined since it was checked;"
+                   " checking it again");
+            continue;
+        }
+        logMsg(LOG_ERR, "Not sealing a TPM passphrase: could not define " +
+               idx + ": " + reason);
+        return false;
+    }
+
+    string bytes;
+    if (!generateRandomBytes(bytes, TPM_PASSPHRASE_SIZE)) {
+        logMsg(LOG_ERR, "Not sealing a TPM passphrase: could not read " +
+               to_string(TPM_PASSPHRASE_SIZE) + " random bytes");
+        if (!removeNVIndex())
+            logMsg(LOG_ERR, "Could not remove " + idx + " after the failure: " +
+                   lastTpmError_);
+        return false;
+    }
+    if (!writeNVIndex(bytes)) {
+        string reason = lastTpmError_;
+        ::clearSensitiveString(bytes);
+        logMsg(LOG_ERR, "Not sealing a TPM passphrase: could not write " +
+               idx + ": " + reason);
+        if (!removeNVIndex())
+            logMsg(LOG_ERR, "Could not remove " + idx + " after the failure: " +
+                   lastTpmError_);
+        return false;
+    }
+    passphrase.swap(bytes);
+    logMsg(LOG_INFO, "Sealed a new passphrase in " + idx);
+    return true;
 }
 
 bool TPMPassphraseGenerator::detectTPM() {
@@ -762,8 +902,63 @@ bool TPMPassphraseGenerator::detectTPM() {
     return false;
 }
 
+/* ***********************************************************************
+ *
+ * Name       : unsealPassphrase
+ *
+ * Description: Unsealing flow: read the passphrase from the NV
+ *              index with the owner auth, up to TPM_MAX_RETRIES attempts
+ *              TPM_RETRY_DELAY_SECS apart. An owner-auth rejection is
+ *              deterministic and is not retried; a failure without a
+ *              parseable response code is a generic failure and is
+ *              retried. A missing owner-auth
+ *              file means no NV read at all. After the last attempt the
+ *              failure is logged at LOG_CRIT. This function never calls
+ *              recoverVault(): without a passphrase there is nothing to
+ *              open the vault with. The outcome is in
+ *              lastUnsealResult().
+ *
+ * ************************************************************************/
 bool TPMPassphraseGenerator::unsealPassphrase(string &passphrase) {
-    (void)passphrase;
+    ::clearSensitiveString(passphrase);
+    const string idx = string("TPM NV index ") + TPM_NV_INDEX_STR;
+
+    if (!ownerAuthReadable()) {
+        lastUnsealResult_ = UnsealResult::OwnerAuthMissing;
+        logMsg(LOG_ERR, "Cannot unseal the TPM passphrase: the owner-auth"
+               " file " + ownerAuthFile_ + " is absent or unreadable; " +
+               idx + " was not read");
+        return false;
+    }
+
+    for (int attempt = 1; attempt <= TPM_MAX_RETRIES; ++attempt) {
+        if (readNVIndex(passphrase)) {
+            lastUnsealResult_ = UnsealResult::Unsealed;
+            if (attempt > 1)
+                logMsg(LOG_INFO, "Unsealed the TPM passphrase on attempt " +
+                       to_string(attempt));
+            return true;
+        }
+        if (isTpmAuthRejection(lastTpmRc_)) {
+            lastUnsealResult_ = UnsealResult::OwnerAuthRejected;
+            logMsg(LOG_ERR, "Cannot unseal the TPM passphrase: the TPM"
+                   " rejected the owner auth (not retried): " +
+                   lastTpmError_);
+            return false;
+        }
+        if (attempt < TPM_MAX_RETRIES) {
+            logMsg(LOG_WARNING, "Unsealing the TPM passphrase failed on"
+                   " attempt " + to_string(attempt) + " of " +
+                   to_string(TPM_MAX_RETRIES) + ": " + lastTpmError_ +
+                   "; retrying in " + to_string(TPM_RETRY_DELAY_SECS) +
+                   " seconds");
+            sleep(TPM_RETRY_DELAY_SECS);
+        }
+    }
+    lastUnsealResult_ = UnsealResult::TpmFailure;
+    logMsg(LOG_CRIT, "Cannot unseal the TPM passphrase from " + idx +
+           " after " + to_string(TPM_MAX_RETRIES) + " attempts: " +
+           lastTpmError_);
     return false;
 }
 
@@ -825,19 +1020,68 @@ NvIndexState TPMPassphraseGenerator::checkNVIndex() {
     return NvIndexState::Ours;
 }
 
+/* ***********************************************************************
+ *
+ * Name       : readStderrFile
+ *
+ * Description: Reads up to TPM_STDERR_MAX_BYTES of a tool's stderr from
+ *              the temporary file it was redirected to, then removes the
+ *              file. stderr never carries the passphrase.
+ *
+ * ************************************************************************/
+static const size_t TPM_STDERR_MAX_BYTES = 4096;
+
+static string readStderrFile(const string &path) {
+    string text;
+    FILE *f = fopen(path.c_str(), "r");
+    if (f) {
+        char buf[512];
+        size_t n;
+        while (text.size() < TPM_STDERR_MAX_BYTES &&
+               (n = fread(buf, 1, sizeof(buf), f)) > 0)
+            text.append(buf, n);
+        fclose(f);
+    }
+    unlink(path.c_str());
+    if (text.size() > TPM_STDERR_MAX_BYTES)
+        text.resize(TPM_STDERR_MAX_BYTES);
+    return text;
+}
+
 bool TPMPassphraseGenerator::runTpmCmd(const string &cmd, string &result,
-                                       int timeoutSecs) {
-    // stdout and stderr are captured together: on failure the tool prints
-    // its "ERROR: Esys_<Function>(0x...)" line, which callers log. On
-    // success the tools used here print nothing on stderr.
+                                       int timeoutSecs, bool stderrApart) {
+    // By default stdout and stderr are captured together: on failure the
+    // tool prints its "ERROR: Esys_<Function>(0x...)" line, which callers
+    // log. With stderrApart, stderr goes to a private temporary file
+    // instead, so a warning printed on a successful run cannot be mixed
+    // into the data on stdout; the file is read only if the run fails.
+    // If the file cannot be created, stderr is discarded: a successful
+    // run still works, and a failure is reported without its error line.
     result.clear();
     lastTpmError_.clear();
     lastTpmRc_ = 0;
-    string full = "timeout " + to_string(timeoutSecs) + "s " + cmd + " 2>&1";
     string tool = cmd.substr(0, cmd.find(' '));
+    string errPath;
+    string redirect = " 2>&1";
+    if (stderrApart) {
+        char tmpl[] = "/tmp/luks-fs-mgr-tpm.XXXXXX";
+        int fd = mkstemp(tmpl);           // mode 0600, owned by the daemon
+        if (fd >= 0) {
+            close(fd);
+            errPath = tmpl;
+            redirect = " 2>'" + errPath + "'";
+        } else {
+            logMsg(LOG_WARNING, "Could not create a temporary file for the "
+                   "stderr of " + tool + "; it is discarded");
+            redirect = " 2>/dev/null";
+        }
+    }
+    string full = "timeout " + to_string(timeoutSecs) + "s " + cmd + redirect;
 
     FILE *out = popen(full.c_str(), "r");
     if (!out) {
+        if (!errPath.empty())
+            unlink(errPath.c_str());
         lastTpmError_ = "could not run " + tool;
         return false;
     }
@@ -854,16 +1098,23 @@ bool TPMPassphraseGenerator::runTpmCmd(const string &cmd, string &result,
     for (size_t i = 0; i < sizeof(buf); ++i)
         vbuf[i] = 0;
 
-    if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+    if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        if (!errPath.empty())
+            unlink(errPath.c_str());
         return true;
+    }
 
-    lastTpmError_ = tpmFailureReason(tool, status, timeoutSecs, result);
+    // The output of a failed command is not passed on. Its error text is
+    // in the combined output, or in the stderr file when kept apart.
+    string errText = stderrApart
+        ? (errPath.empty() ? string() : readStderrFile(errPath))
+        : result;
+    ::clearSensitiveString(result);
+    lastTpmError_ = tpmFailureReason(tool, status, timeoutSecs, errText);
     if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) != 124 &&
         WEXITSTATUS(status) != 127)
-        lastTpmRc_ = tpmResponseCode(result);
-    // The output of a failed command is not passed on: it only holds the
-    // error text, which is now in lastTpmError_.
-    ::clearSensitiveString(result);
+        lastTpmRc_ = tpmResponseCode(errText);
+    ::clearSensitiveString(errText);
     return false;
 }
 
@@ -898,7 +1149,11 @@ bool TPMPassphraseGenerator::writeNVIndex(const string &data) {
 
     // The data goes to tpm2_nvwrite through stdin ("-i -"), never on a
     // command line. The tool's output is discarded, so its error line is
-    // not available here; the exit status is.
+    // not available here, only the exit status: lastTpmRc_ stays 0 and
+    // an owner-auth rejection on the write is reported as a generic
+    // failure. That is enough because the caller handles every write
+    // failure the same way (the seal fails and the index defined for it
+    // is removed); only the unseal path needs to tell a rejection apart.
     string cmd = "timeout " + to_string(TPM_OP_TIMEOUT_SECS) +
                  "s tpm2_nvwrite " + TPM_NV_INDEX_STR + " " +
                  ownerAuthArgs() + " -i - -T " + TPM_TCTI +
@@ -929,14 +1184,15 @@ bool TPMPassphraseGenerator::readNVIndex(string &data) {
                  ownerAuthArgs() + " -s " + to_string(TPM_NV_SIZE) +
                  " -T " + TPM_TCTI;
     string output;
-    if (!runTpmCmd(cmd, output, TPM_OP_TIMEOUT_SECS)) {
+    // stderr apart: a warning from the tools on a successful read must
+    // not be mixed into the passphrase on stdout.
+    if (!runTpmCmd(cmd, output, TPM_OP_TIMEOUT_SECS, true)) {
         logMsg(LOG_WARNING, string("Could not read TPM NV index ") +
                TPM_NV_INDEX_STR + ": " + lastTpmError_);
         return false;
     }
-    // Exactly the NV size, raw bytes. Anything else (for example a
-    // warning mixed into the output) is a failure; the bytes are not
-    // logged.
+    // Exactly the NV size, raw bytes. Anything else is a failure; the
+    // bytes are not logged.
     if (output.size() != static_cast<size_t>(TPM_NV_SIZE)) {
         lastTpmError_ = "tpm2_nvread returned " + to_string(output.size()) +
                         " bytes, expected " + to_string(TPM_NV_SIZE);

@@ -39,6 +39,19 @@ static const char* const TPM_NV_ATTRIBUTES_STR = "ownerread|ownerwrite";
 // defined: TPM_RC_HANDLE (0x08B) for the first handle (TPM_RC_H + TPM_RC_1).
 static const uint32_t TPM_RC_HANDLE_1 = 0x18B;
 
+// TPM_RC_NV_DEFINED: tpm2_nvdefine on an index that is already defined.
+// A format-zero code from the TPM, not an authorization failure.
+static const uint32_t TPM_RC_NV_DEFINED = 0x14C;
+
+// Format-one error numbers (bits 5:0) of the two owner-auth rejections,
+// TPM_RC_BAD_AUTH (0x0A2) and TPM_RC_AUTH_FAIL (0x08E).
+static const uint32_t TPM_RC_FMT1 = 0x080;
+static const uint32_t TPM_RC_FMT1_ERROR_MASK = 0x03F;
+static const uint32_t TPM_RC_BAD_AUTH_NUMBER = 0x022;
+static const uint32_t TPM_RC_AUTH_FAIL_NUMBER = 0x00E;
+// TSS layer (bits 23:16); 0 means the TPM itself produced the code.
+static const uint32_t TSS2_RC_LAYER_MASK = 0x00FF0000;
+
 // Timeouts and retries
 static const int TPM_DETECT_TIMEOUT_SECS = 10;
 static const int TPM_OP_TIMEOUT_SECS = 5;

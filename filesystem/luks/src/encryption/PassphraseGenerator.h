@@ -45,28 +45,57 @@ enum class NvIndexState {
               // the index must not be defined, removed or redefined
 };
 
+// Outcome of the last unsealPassphrase() call, for the caller to decide
+// between an owner-auth problem and a generic TPM failure.
+enum class UnsealResult {
+    Unsealed,           // the passphrase was read from the NV index
+    OwnerAuthMissing,   // owner-auth file absent or unreadable; no NV read
+    OwnerAuthRejected,  // the TPM rejected the owner auth (BAD_AUTH or
+                        // AUTH_FAIL from the TPM itself); not retried
+    TpmFailure          // any other failure, after all attempts
+};
+
 // TPM passphrase generator. The passphrase is stored in a TPM NV index
 // under the owner hierarchy (see TpmConstants.h).
 class TPMPassphraseGenerator : public PassphraseGenerator {
  public:
+    TPMPassphraseGenerator();
+
+    // Same as sealNewPassphrase(shaPhrase, true): an index of ours is
+    // never removed, because a vault may still need it.
     bool generatePassphrase(std::string &shaPhrase) override;
+
+    // Generate a new 32-byte passphrase and seal it in the NV index.
+    // vaultExists tells whether a LUKS vault exists on the host: only
+    // when it does not (a fresh create after a reinstall that left the
+    // TPM uncleared) is a stale index of ours removed and defined again.
+    // Returns false, with nothing sealed, on any failure or NV conflict;
+    // the caller then falls back to HWID_V2.
+    bool sealNewPassphrase(std::string &passphrase, bool vaultExists);
 
     // TPM-specific operations
     bool detectTPM();
+    // Read the sealed passphrase, retrying a generic failure. The
+    // outcome is in lastUnsealResult().
     bool unsealPassphrase(std::string &passphrase);
+    UnsealResult lastUnsealResult() const { return lastUnsealResult_; }
     bool sealPassphrase(const std::string &passphrase);
     bool removeNVIndex();
     // One tpm2_nvreadpublic call; see NvIndexState.
     NvIndexState checkNVIndex();
 
  private:
+    // Runs one tpm2 tool. stderrApart keeps the tool's stderr out of
+    // result (used for tpm2_nvread, whose stdout is the passphrase).
     bool runTpmCmd(const std::string &cmd, std::string &result,
-                   int timeoutSecs);
+                   int timeoutSecs, bool stderrApart = false);
     bool generateRandomBytes(std::string &bytes, int count);
     bool defineNVIndex();
     bool writeNVIndex(const std::string &data);
     bool readNVIndex(std::string &data);
     void clearSensitiveString(std::string &s);
+    std::string ownerAuthArgs() const;
+    bool ownerAuthReadable();
 
     // Why the last TPM command failed (exit status and the tool's ERROR
     // line), for log messages. Never holds command output on success.
@@ -74,6 +103,10 @@ class TPMPassphraseGenerator : public PassphraseGenerator {
     // TPM2 response code from the tool's "ERROR: Esys_<Function>(0x...)"
     // line of the last failed command; 0 if there was none.
     uint32_t lastTpmRc_ = 0;
+    UnsealResult lastUnsealResult_ = UnsealResult::TpmFailure;
+    // Owner-auth file passed to the tools (TPM_OWNER_AUTH_FILE); tests
+    // point it elsewhere.
+    std::string ownerAuthFile_;
 
     // Unit tests reach the private NV operations through this class.
     friend class TPMPassphraseGeneratorTestAccess;
