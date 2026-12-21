@@ -24,12 +24,14 @@
 #include <string>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <ctime>
 #include <type_traits>
 #include <atomic>
 #include <climits>
 #include <stdexcept>
 #include "PassphraseGenerator.h"
+#include "TpmConstants.h"
 #define CONTROLLER_0 "controller-0"
 #define CONTROLLER_1 "controller-1"
 #define BUFFER                1024
@@ -50,6 +52,11 @@ const char *createdConfigFile = "/etc/luks-fs-mgr.d/created_luks.json";
 const char *stagingDirectoryPath = "/var/luks/stx/.clone_staging";
 const char *luksControllerDataPath = "/var/luks/stx/luks_fs/controller/";
 const char *pidFileName = "/var/run/luks-fs-mgr.pid";
+// TPM selection inputs. Tests point these at temporary files and replace
+// the pause between polls.
+const char *tpmDeviceNode = TPM_DEVICE_NODE;
+const char *ownerAuthFile = TPM_OWNER_AUTH_FILE;
+int tpmDeviceWaitSecs = TPM_DEVICE_WAIT_SECS;
 atomic<bool> exitFlag(false);
 atomic<bool> removeLegacyKeyslotFlag(false);
 // Define a struct to hold configuration variables
@@ -594,27 +601,219 @@ bool writeJSONToFile(const char *filePath, json_object *jsonObj) {
 
     return true;
 }
+// The mechanism selected by the last passPhraseType() call.
+PassphraseMechanism lastSelectedMechanism = HWID_SystemUUID;
+
 /* ***********************************************************************
  *
  * Name       : getPassPhraseType
  *
- * Description: Returns the passphrase type string for the current
- *              system configuration. Used when writing created_luks.json.
+ * Description: Returns the passphrase type string that matches the last
+ *              selection made by passPhraseType(): "TPM" for the TPM
+ *              mechanism, "HWID_V2" otherwise. Used when writing
+ *              created_luks.json.
  *
  * ************************************************************************/
 string getPassPhraseType() {
-    return "HWID_V2";
+    return lastSelectedMechanism == TPM_EncryptedFile ? "TPM" : "HWID_V2";
 }
+
+/* ***********************************************************************
+ *
+ * Name       : defaultTpmWaitPause
+ *
+ * Description: One pause between polls for the TPM device node.
+ *
+ * ************************************************************************/
+void defaultTpmWaitPause() {
+    usleep(1000000 / TPM_DEVICE_POLLS_PER_SEC);
+}
+
+void (*tpmWaitPause)() = defaultTpmWaitPause;
+
+/* ***********************************************************************
+ *
+ * Name       : tpmDeviceNodePresent
+ *
+ * Description: True if the TPM device node exists. Only the file system is
+ *              asked; the TPM resource manager and the system bus are not
+ *              contacted.
+ *
+ * ************************************************************************/
+bool tpmDeviceNodePresent() {
+    struct stat st;
+    return stat(tpmDeviceNode, &st) == 0;
+}
+
+/* ***********************************************************************
+ *
+ * Name       : waitForTpmDeviceNode
+ *
+ * Description: Polls for the TPM device node for up to waitSecs seconds,
+ *              TPM_DEVICE_POLLS_PER_SEC times per second, with no TPM or
+ *              system bus contact.
+ *
+ * Returns    : true if the node is present, false if it is still absent
+ *              after the wait or a stop request (SIGTERM) ended it.
+ *
+ * ************************************************************************/
+bool waitForTpmDeviceNode(int waitSecs) {
+    int polls = waitSecs * TPM_DEVICE_POLLS_PER_SEC;
+    for (int i = 0; i <= polls; ++i) {
+        if (tpmDeviceNodePresent())
+            return true;
+        // A stop request (SIGTERM) ends the wait at once.
+        if (exitFlag.load())
+            return false;
+        if (i < polls)
+            tpmWaitPause();
+    }
+    return false;
+}
+
+/* ***********************************************************************
+ *
+ * Name       : readRecordedPassphraseType
+ *
+ * Description: Reads PASSPHRASE_TYPE from created_luks.json into a string
+ *              that stays valid after the JSON object is released.
+ *
+ * Returns    : The recorded type, or an empty string if there is no
+ *              created_luks.json (no vault yet), it cannot be read, or it
+ *              has no PASSPHRASE_TYPE.
+ *
+ * ************************************************************************/
+string readRecordedPassphraseType() {
+    struct stat st;
+    if (stat(createdConfigFile, &st) != 0)
+        return "";
+
+    json_object *jsonConfig = nullptr;
+    CreatedLuksConfig luksConfig;
+    if (!parseJSONConfig(createdConfigFile, luksConfig, &jsonConfig)) {
+        json_object_put(jsonConfig);
+        log("Could not read PASSPHRASE_TYPE from " + string(createdConfigFile) +
+            "; the host is treated as not yet on TPM", LOG_WARNING);
+        return "";
+    }
+    string type = luksConfig.passphraseType ? luksConfig.passphraseType : "";
+    json_object_put(jsonConfig);
+    return type;
+}
+
 /* ***********************************************************************
  *
  * Name       : passPhraseType
  *
- * Description: Returns the passphrase mechanism enum for the current
- *              system.
+ * Description: Selects the passphrase mechanism for this boot.
+ *
+ *              The recorded PASSPHRASE_TYPE decides how the TPM is
+ *              treated:
+ *              - "TPM": the host is committed to the TPM and there is no
+ *                HWID keyslot to fall back to. No detection is run and
+ *                the type is not rewritten. If the device node is absent
+ *                it is polled for up to tpmDeviceWaitSecs seconds with no
+ *                TPM or bus contact; if it does not appear a LOG_CRIT
+ *                message is logged and the function fails, with the vault
+ *                left unopened and unchanged. Otherwise the TPM mechanism
+ *                is selected and the unseal is left to the caller.
+ *              - "HWID", "HWID_V2" or none (not yet on TPM): HWID_V2 is
+ *                selected, unless all of these hold, which selects the
+ *                TPM: the device node is present (checked first, so a
+ *                host without a TPM waits for nothing and never contacts
+ *                the resource manager); the owner-auth file is present
+ *                and readable (required before any TPM use, so a host
+ *                that platform provisioning has not reached never
+ *                touches the TPM); and detectTPM() succeeds within its
+ *                bound (the first connection starts tpm2-abrmd through
+ *                its D-Bus activation file; the daemon does not call
+ *                systemctl).
+ *              - any other value: the TPM is not considered and HWID_V2
+ *                is selected.
+ *
+ * Returns    : true with mechanism set, false if the host must not
+ *              continue (a LOG_CRIT message has been logged).
  *
  * ************************************************************************/
-PassphraseMechanism passPhraseType() {
-    return HWID_SystemUUID;
+bool passPhraseType(PassphraseMechanism &mechanism) {
+    const string node = tpmDeviceNode;
+    const string recorded = readRecordedPassphraseType();
+    mechanism = HWID_SystemUUID;
+    lastSelectedMechanism = mechanism;
+
+    if (recorded == "TPM") {
+        if (!tpmDeviceNodePresent()) {
+            log("PASSPHRASE_TYPE is TPM and " + node + " is absent; waiting"
+                " up to " + to_string(tpmDeviceWaitSecs) + " seconds for it"
+                " (the TPM resource manager is not contacted)", LOG_WARNING);
+            if (!waitForTpmDeviceNode(tpmDeviceWaitSecs)) {
+                if (exitFlag.load()) {
+                    log("Stop requested while waiting for " + node +
+                        "; the LUKS-FS is left unchanged", LOG_INFO);
+                    return false;
+                }
+                log("The TPM device node " + node + " did not appear within " +
+                    to_string(tpmDeviceWaitSecs) + " seconds. This host's"
+                    " LUKS-FS is protected by the TPM, so it cannot be"
+                    " opened without it. The LUKS-FS is intact and has not"
+                    " been changed. Check that the TPM is enabled in the"
+                    " BIOS and that the TPM interface driver (tpm_tis or"
+                    " tpm_crb) is loaded, then restart luks-fs-mgr.",
+                    LOG_CRIT);
+                return false;
+            }
+            log(node + " appeared", LOG_INFO);
+        }
+        mechanism = TPM_EncryptedFile;
+        lastSelectedMechanism = mechanism;
+        log("Selected the TPM passphrase: PASSPHRASE_TYPE is TPM", LOG_INFO);
+        return true;
+    }
+
+    if (!recorded.empty() && recorded != "HWID" && recorded != "HWID_V2") {
+        log("Unrecognized PASSPHRASE_TYPE \"" + recorded + "\"; the TPM is"
+            " not considered. Selected the HWID_V2 passphrase", LOG_WARNING);
+        return true;
+    }
+
+    if (!tpmDeviceNodePresent()) {
+        log("Selected the HWID_V2 passphrase: " + node + " is absent, so the"
+            " TPM is unavailable", LOG_INFO);
+        return true;
+    }
+
+    // The owner-auth file is a precondition for any use of the TPM. Until
+    // platform provisioning creates it, its absence is the normal state of
+    // a host and is logged at LOG_INFO only. A file that exists but cannot
+    // be used is reported at LOG_WARNING.
+    struct stat authStat;
+    if (stat(ownerAuthFile, &authStat) != 0 && errno == ENOENT) {
+        log("Selected the HWID_V2 passphrase: the owner-auth file " +
+            string(ownerAuthFile) + " is absent, so platform provisioning"
+            " has not set up the TPM yet", LOG_INFO);
+        return true;
+    }
+    string auth;
+    bool authReadable = readOwnerAuthFromFile(ownerAuthFile, auth);
+    clearSensitiveString(auth);
+    if (!authReadable) {
+        log("Selected the HWID_V2 passphrase: the owner-auth file " +
+            string(ownerAuthFile) + " exists but cannot be used", LOG_WARNING);
+        return true;
+    }
+
+    TPMPassphraseGenerator tpm;
+    if (!tpm.detectTPM()) {
+        log("Selected the HWID_V2 passphrase: the TPM resource manager did"
+            " not respond", LOG_INFO);
+        return true;
+    }
+
+    mechanism = TPM_EncryptedFile;
+    lastSelectedMechanism = mechanism;
+    log("Selected the TPM passphrase: " + node + " is present, the owner-auth"
+        " file is readable and the TPM resource manager responded", LOG_INFO);
+    return true;
 }
 /* ***********************************************************************
  *
@@ -2415,6 +2614,42 @@ bool restoreStagingData(const char *mountPath) {
     log("Clone staging data restored successfully", LOG_INFO);
     return true;
 }
+/* ***********************************************************************
+ *
+ * Name       : holdBackTpmSelection
+ *
+ * Description: main() does not use the TPM passphrase yet: unsealing it
+ *              for a vault on the TPM, and sealing one only for a new
+ *              vault, come with a later change. Until then a TPM
+ *              selection is not acted on:
+ *              - a host not yet on TPM keeps the HWID_V2 passphrase, and
+ *                the selection is reset so created_luks.json records
+ *                HWID_V2;
+ *              - a host recorded as TPM cannot be opened by this version;
+ *                it exits with failure and the vault is left unchanged.
+ *              No host is recorded as TPM before the owner-auth file
+ *              exists, and nothing creates that file yet.
+ *
+ * Returns    : true to continue with mechanism (HWID_V2), false if the
+ *              daemon must exit (logged at LOG_CRIT).
+ *
+ * ************************************************************************/
+bool holdBackTpmSelection(PassphraseMechanism &mechanism) {
+    if (mechanism != TPM_EncryptedFile)
+        return true;
+    if (readRecordedPassphraseType() == "TPM") {
+        log("This LUKS-FS is recorded as protected by the TPM, but this"
+            " version of luks-fs-mgr cannot open a TPM vault. The LUKS-FS is"
+            " intact and has not been changed.", LOG_CRIT);
+        return false;
+    }
+    log("The TPM is available, but the TPM passphrase is not used by this"
+        " version; using the HWID_V2 passphrase", LOG_INFO);
+    mechanism = HWID_SystemUUID;
+    lastSelectedMechanism = mechanism;
+    return true;
+}
+
 int main() {
     int rc = 0;
     bool isController = false;
@@ -2448,7 +2683,16 @@ int main() {
     string passphrase;
     string volName;
     // Getting Passphrase from passphraseGenerator
-    PassphraseMechanism selectedMechanism = passPhraseType();
+    PassphraseMechanism selectedMechanism;
+    if (!passPhraseType(selectedMechanism)) {
+        // The reason, with what to check, has been logged at LOG_CRIT.
+        // No passphrase exists without the TPM, so recoverVault() is not
+        // called and the vault stays unopened and unchanged. A stop
+        // request during the device wait is a normal exit.
+        return exitFlag.load() ? 0 : 1;
+    }
+    if (!holdBackTpmSelection(selectedMechanism))
+        return 1;
     auto passphraseGenerator =
       PassphraseGeneratorFactory::createPassphraseGenerator(selectedMechanism);
     bool passStatus = passphraseGenerator->generatePassphrase(passphrase);
