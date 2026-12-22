@@ -24,6 +24,10 @@ export KUBECONFIG=/etc/kubernetes/admin.conf
 CONF_DIR=/etc/k8s-post-recovery.d
 SLEEP_DELAY_SEC=15
 REBOOT_CORDONED=/etc/platform/.reboot_cordoned
+# Set by maintenance while the host is locked; the /var/persist copy
+# survives a reboot.
+NODE_LOCKED_FILE=/var/run/.node_locked
+NODE_LOCKED_FILE_BACKUP=/var/persist/mtc/.node_locked
 
 NAME=$(basename $0)
 PIDFILE=/var/run/${NAME}.pid
@@ -474,7 +478,18 @@ function _examine_pods {
     _missing_network_pods $1
 }
 
+function _is_host_locked {
+    [ -f ${NODE_LOCKED_FILE} ] || [ -f ${NODE_LOCKED_FILE_BACKUP} ]
+}
+
 function _uncordon_node {
+    # Skip the uncordon while locked: the cordon belongs to the lock, not to
+    # the reboot drain, and is cleared when the host is unlocked.
+    if _is_host_locked; then
+        LOG "${HOST} is locked, skipping uncordon."
+        return
+    fi
+
     if kubectl uncordon ${HOST} > /dev/null 2>&1; then
         if [ -f ${REBOOT_CORDONED} ]; then
             LOG "Removing cordoned file: ${REBOOT_CORDONED}"
